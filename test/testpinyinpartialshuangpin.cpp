@@ -2,10 +2,10 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #include <algorithm>
-#include <iterator>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -17,15 +17,16 @@
 #include "libime/core/historybigram.h"
 #include "libime/core/lattice.h"
 #include "libime/core/userlanguagemodel.h"
+#include "libime/pinyin/constants.h"
 #include "libime/pinyin/pinyincontext.h"
+#include "libime/pinyin/pinyincorrectionprofile.h"
 #include "libime/pinyin/pinyindecoder.h"
 #include "libime/pinyin/pinyindecoder_p.h"
-#include "testdir.h"
-#include "libime/pinyin/pinyincorrectionprofile.h"
 #include "libime/pinyin/pinyindictionary.h"
 #include "libime/pinyin/pinyinencoder.h"
 #include "libime/pinyin/pinyinime.h"
 #include "libime/pinyin/shuangpinprofile.h"
+#include "testdir.h"
 
 using namespace libime;
 
@@ -878,11 +879,19 @@ void expectOrdinaryScoreOrder(PinyinContext &context) {
         if (candidate.sentence().empty()) {
             continue;
         }
-        if (candidate.sentence().back()->to()->index() ==
-            context.size() - context.selectedLength()) {
-            FCITX_ASSERT(std::abs(candidate.score() -
-                                  completeScore(context, candidate)) < 0.0001F);
+        // Compute the original first-edge distance independently of the
+        // per-update cache, including partial candidates and edited suffixes.
+        size_t distance = 0;
+        const auto *endpoint = candidate.sentence().back()->to();
+        while (!endpoint->nexts().empty()) {
+            endpoint = &endpoint->nexts().front();
+            ++distance;
         }
+        const auto penalty = context.ime()->model()->unknownPenalty() /
+                             PINYIN_DISTANCE_PENALTY_FACTOR;
+        const auto expected = completeScore(context, candidate) +
+                              static_cast<float>(distance) * penalty;
+        FCITX_ASSERT(std::abs(candidate.score() - expected) < 0.0001F);
         if (i) {
             FCITX_ASSERT(candidates[i - 1].score() >= candidate.score());
         }

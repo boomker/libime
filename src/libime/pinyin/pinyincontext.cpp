@@ -1412,6 +1412,10 @@ void PinyinContext::update() {
                 const auto &eos = endNodes.front();
                 const auto distancePenalty = d->ime_->model()->unknownPenalty() /
                                              PINYIN_DISTANCE_PENALTY_FACTOR;
+                // Candidates sharing an endpoint have the same distance. Keep
+                // the graph's first-edge distance, and discard this cache with
+                // the update so edits cannot reuse distances from an old graph.
+                std::vector<std::optional<size_t>> distances(graph.size() + 1);
                 for (auto &candidate : d->candidates_) {
                     State current = state;
                     float score = 0;
@@ -1424,9 +1428,14 @@ void PinyinContext::update() {
                     State afterEOS;
                     score += d->ime_->model()->score(current, eos, afterEOS);
                     if (!candidate.sentence().empty()) {
-                        const auto distance = graph.distanceToEnd(
-                            *candidate.sentence().back()->to());
-                        score += static_cast<float>(distance) * distancePenalty;
+                        const auto *endpoint =
+                            candidate.sentence().back()->to();
+                        auto &distance = distances[endpoint->index()];
+                        if (!distance) {
+                            distance = graph.distanceToEnd(*endpoint);
+                        }
+                        score +=
+                            static_cast<float>(*distance) * distancePenalty;
                     }
                     candidate.setScore(score);
                 }

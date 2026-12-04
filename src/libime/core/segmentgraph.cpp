@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <boost/container_hash/hash.hpp>
 #include <boost/range/combine.hpp>
 #include <boost/tuple/tuple.hpp>
 
@@ -59,14 +60,16 @@ bool SegmentGraphBase::bfs(const SegmentGraphNode *from,
 }
 
 size_t SegmentGraph::check(const SegmentGraph &graph) const {
-    std::priority_queue<
-        std::pair<const SegmentGraphNode *, const SegmentGraphNode *>,
-        std::vector<
-            std::pair<const SegmentGraphNode *, const SegmentGraphNode *>>,
-        SegmentGraphNodePairGreater>
+    using NodePair =
+        std::pair<const SegmentGraphNode *, const SegmentGraphNode *>;
+    std::priority_queue<NodePair, std::vector<NodePair>,
+                        SegmentGraphNodePairGreater>
         q;
+    std::unordered_set<NodePair, boost::hash<NodePair>> visited;
 
-    q.emplace(&start(), &graph.start());
+    const NodePair startPair{&start(), &graph.start()};
+    visited.insert(startPair);
+    q.push(startPair);
     while (!q.empty()) {
         auto [old, now] = q.top();
         q.pop();
@@ -90,7 +93,11 @@ size_t SegmentGraph::check(const SegmentGraph &graph) const {
             for (auto t : boost::combine(old->nexts(), now->nexts())) {
                 nold = &boost::get<0>(t);
                 nnow = &boost::get<1>(t);
-                q.emplace(nold, nnow);
+                // Branches can converge on the same pair. Queue it only once,
+                // while keeping index order to find the earliest difference.
+                if (visited.emplace(nold, nnow).second) {
+                    q.emplace(nold, nnow);
+                }
             }
         } while (0);
     }

@@ -645,9 +645,8 @@ void PinyinDictionary::matchPrefixImpl(
                                     static_cast<PinyinMatchState *>(helper)}
                : PinyinMatchContext{graph, callback, ignore, localMatchedPaths};
 
-    // A queue to make sure that node with smaller index will be visted first
-    // because we want to make sure every predecessor node are visited before
-    // visit the current node.
+    // Visit smaller indices first so that every predecessor is matched before
+    // the current node.
     using SegmentGraphNodeQueue =
         std::priority_queue<const SegmentGraphNode *,
                             std::vector<const SegmentGraphNode *>,
@@ -655,6 +654,8 @@ void PinyinDictionary::matchPrefixImpl(
     SegmentGraphNodeQueue q;
 
     const auto &start = graph.start();
+    // This is per traversal: cached prefix nodes still lead to new suffixes.
+    std::unordered_set<const SegmentGraphNode *> scheduled{&start};
     q.push(&start);
 
     // The match is done with a bfs.
@@ -668,9 +669,11 @@ void PinyinDictionary::matchPrefixImpl(
         const auto *currentNode = q.top();
         q.pop();
 
-        // Push successors into the queue.
+        // Converging paths must not repeatedly expand the same successors.
         for (const auto &node : currentNode->nexts()) {
-            q.push(&node);
+            if (scheduled.insert(&node).second) {
+                q.push(&node);
+            }
         }
 
         d->matchNode(context, *currentNode);

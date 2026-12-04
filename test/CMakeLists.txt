@@ -5,7 +5,9 @@ set(LIBIME_SINGLE_FILE_TEST
     testtable
     testpinyindata
     testpinyinencoder
+    testsegmentgraph
     testpinyinpartialshuangpin
+    testpinyindictionarygraph
     testinputbuffer
     testhistorybigram
     testshuangpinprofile
@@ -32,6 +34,10 @@ foreach(TESTCASE ${LIBIME_SINGLE_FILE_TEST})
     add_test(NAME ${TESTCASE}
              COMMAND ${TESTCASE})
 endforeach()
+
+# A branching graph must be checked by node pairs, not by all possible paths.
+set_tests_properties(testsegmentgraph PROPERTIES TIMEOUT 10)
+set_tests_properties(testpinyindictionarygraph PROPERTIES TIMEOUT 10)
 
 if (ENABLE_DATA)
     add_dependencies(testpinyinime_unit lm)
