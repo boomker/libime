@@ -33,6 +33,7 @@ struct ShuangpinRecoveryCandidate {
     std::string word;
     std::string encodedPinyin;
     size_t inputLength;
+    float score = 0;
 };
 
 class LIBIMEPINYIN_EXPORT PinyinContext : public InputBuffer {

@@ -870,7 +870,8 @@ PinyinContext::shuangpinRecoveryCandidates(size_t limit) const {
             })) {
             continue;
         }
-        results.push_back({std::move(word), std::move(encoded), keys.size()});
+        results.push_back(
+            {std::move(word), std::move(encoded), keys.size(), candidate.score()});
         if (results.size() == count) {
             break;
         }
