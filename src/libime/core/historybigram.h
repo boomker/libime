@@ -14,6 +14,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -93,6 +94,14 @@ public:
      * @since 1.1.14
      */
     int32_t rawUnigramFrequency(WordWithCodeView word) const;
+
+    /**
+     * Query raw frequencies of learned words with a case-sensitive prefix.
+     * Counts include all validation codes and history pools, as with
+     * rawUnigramFrequency({word, ""}). Keys preserve the learned spelling.
+     */
+    std::unordered_map<std::string, int32_t>
+    rawUnigramFrequencies(std::string_view prefix) const;
 
     /**
      * Query the raw frequency of the bigram.

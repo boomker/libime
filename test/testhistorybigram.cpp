@@ -10,6 +10,7 @@
 #include <ranges>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/stringutils.h>
@@ -114,10 +115,12 @@ void testBasic() {
 void testOverflow() {
     using namespace libime;
     HistoryBigram history;
+    history.add({"apple"});
     constexpr auto total = 100000;
     for (auto i : std::views::iota(0, total)) {
         history.add({std::to_string(i)});
     }
+    FCITX_ASSERT(history.rawUnigramFrequencies("a").empty());
     std::stringstream dump;
     history.dump(dump);
     int i;
@@ -175,6 +178,62 @@ void testPredict() {
                          std::to_string(3), std::to_string(4)})
             << result;
     }
+}
+
+void testRawUnigramFrequencies() {
+    using namespace libime;
+    HistoryBigram history;
+    FCITX_ASSERT(history.rawUnigramFrequencies("a").empty());
+    history.addWithCode({{"apple", "code1"}});
+    // Move the first spelling into the oldest pool.
+    for (auto i : std::views::iota(0, 128 + 8192)) {
+        history.add({std::to_string(i)});
+    }
+    history.addWithCode({{"apple", "code2"}});
+    // Move the second spelling into the middle pool.
+    for (auto i : std::views::iota(0, 128)) {
+        history.add({std::to_string(i)});
+    }
+    history.add({"apple"});
+    history.add({"a", "applepie", "Apple"});
+    history.addWithCode({{"banana", "apple"}});
+    const std::unordered_map<std::string, int32_t> expected = {
+        {"a", 1}, {"apple", 3}, {"applepie", 1}};
+    FCITX_ASSERT(history.rawUnigramFrequencies("a") == expected);
+    FCITX_ASSERT(history.rawUnigramFrequencies("apple") ==
+                 (std::unordered_map<std::string, int32_t>{{"apple", 3},
+                                                           {"applepie", 1}}));
+    FCITX_ASSERT(history.rawUnigramFrequencies("applepie") ==
+                 (std::unordered_map<std::string, int32_t>{{"applepie", 1}}));
+    FCITX_ASSERT(history.rawUnigramFrequencies("A") ==
+                 (std::unordered_map<std::string, int32_t>{{"Apple", 1}}));
+    FCITX_ASSERT(history.rawUnigramFrequencies("apples").empty());
+    FCITX_ASSERT(history.rawUnigramFrequencies("z").empty());
+    for (const auto &[word, frequency] : expected) {
+        FCITX_ASSERT(history.rawUnigramFrequency({word, ""}) == frequency);
+    }
+
+    std::stringstream binary;
+    history.save(binary);
+    HistoryBigram restored;
+    restored.load(binary);
+    FCITX_ASSERT(restored.rawUnigramFrequencies("a") == expected);
+    FCITX_ASSERT(restored.rawUnigramFrequencies("A") ==
+                 history.rawUnigramFrequencies("A"));
+    std::stringstream text;
+    history.dump(text);
+    restored.loadText(text);
+    FCITX_ASSERT(restored.rawUnigramFrequencies("a") == expected);
+
+    restored.forget("apple", "code1");
+    FCITX_ASSERT(restored.rawUnigramFrequencies("a").at("apple") == 2);
+    FCITX_ASSERT(restored.rawUnigramFrequency({"apple", ""}) == 2);
+    restored.forget("apple");
+    FCITX_ASSERT(
+        restored.rawUnigramFrequencies("a") ==
+        (std::unordered_map<std::string, int32_t>{{"a", 1}, {"applepie", 1}}));
+    restored.clear();
+    FCITX_ASSERT(restored.rawUnigramFrequencies("a").empty());
 }
 
 void testSaveAndLoad() {
@@ -348,6 +407,7 @@ int main() {
     testBasic();
     testOverflow();
     testRetention();
+    testRawUnigramFrequencies();
     testPredict();
     testSaveAndLoad();
     testSaveAndLoadText();

@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -420,6 +421,26 @@ public:
 
     int32_t unigramFreq(WordWithCodeView s) const { return unigram_.freq(s); }
 
+    void fillUnigramFrequencies(
+        std::unordered_map<std::string, int32_t> &frequencies,
+        std::string_view prefix) const {
+        const auto &trie = unigram_.trie();
+        trie.foreach(prefix, [&trie, &frequencies, prefix](
+                                 int32_t value, size_t len,
+                                 WeightedTrie::TrieType::position_type pos) {
+            std::string word;
+            trie.suffix(word, prefix.size() + len, pos);
+            const auto separator = word.find(wordCodeSeparator);
+            if (separator != std::string::npos) {
+                word.erase(separator);
+            }
+            if (word != "<s>" && word != "</s>") {
+                frequencies[std::move(word)] += value;
+            }
+            return true;
+        });
+    }
+
     int32_t bigramFreq(WordWithCodeView s, WordWithCodeView s2) const {
         return bigram_.freq(s, s2);
     }
@@ -802,6 +823,16 @@ int32_t HistoryBigram::rawUnigramFrequency(WordWithCodeView word) const {
         freq += pool.unigramFreq(word);
     }
     return freq;
+}
+
+std::unordered_map<std::string, int32_t>
+HistoryBigram::rawUnigramFrequencies(std::string_view prefix) const {
+    FCITX_D();
+    std::unordered_map<std::string, int32_t> frequencies;
+    for (const auto &pool : d->pools_) {
+        pool.fillUnigramFrequencies(frequencies, prefix);
+    }
+    return frequencies;
 }
 
 int32_t HistoryBigram::rawBigramFrequency(WordWithCodeView prev,
