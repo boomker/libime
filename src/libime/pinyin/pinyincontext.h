@@ -36,6 +36,13 @@ struct ShuangpinRecoveryCandidate {
     float score = 0;
 };
 
+/// A displayed syllable and its absolute range in the original input.
+struct PinyinPreeditSyllable {
+    size_t from;
+    size_t to;
+    std::string text;
+};
+
 class LIBIMEPINYIN_EXPORT PinyinContext : public InputBuffer {
     friend class PinyinMatchState;
 
@@ -141,6 +148,9 @@ public:
     /// Mixed preedit (selected hanzi + pinyin).
     std::pair<std::string, size_t>
     preeditWithCursor(PinyinPreeditMode mode) const;
+    std::pair<std::string, size_t>
+    preeditWithCursor(PinyinPreeditMode mode,
+                      std::vector<PinyinPreeditSyllable> *syllables) const;
 
     std::string preedit() const;
 

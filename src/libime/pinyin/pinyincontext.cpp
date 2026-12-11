@@ -1611,7 +1611,16 @@ std::string PinyinContext::preedit(PinyinPreeditMode mode) const {
 
 std::pair<std::string, size_t>
 PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
+    return preeditWithCursor(mode, nullptr);
+}
+
+std::pair<std::string, size_t> PinyinContext::preeditWithCursor(
+    PinyinPreeditMode mode,
+    std::vector<PinyinPreeditSyllable> *syllables) const {
     FCITX_D();
+    if (syllables) {
+        syllables->clear();
+    }
     std::string ss = selectedSentence();
     const auto len = selectedLength();
     auto c = cursor();
@@ -1740,6 +1749,11 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
                 if (c > from + len && c <= to + len) {
                     actualCursor = startPivot + cursorInPinyin;
                 }
+                if (syllables &&
+                    pinyin.find_first_not_of('\'') != std::string_view::npos) {
+                    syllables->push_back(
+                        {from + len, to + len, ss.substr(startPivot)});
+                }
             }
         }
     }
@@ -1758,6 +1772,22 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
         const auto suffix = std::string_view(userInput()).substr(len + covered);
         ss.append(suffix.data(), suffix.size());
         resultSize += suffix.size();
+        if (syllables) {
+            for (size_t from = len + covered; from < size();) {
+                if (userInput()[from] == '\'') {
+                    ++from;
+                    continue;
+                }
+                auto to = from + 1;
+                while (to < size() && to < from + 2 &&
+                       userInput()[to] != '\'') {
+                    ++to;
+                }
+                syllables->push_back(
+                    {from, to, userInput().substr(from, to - from)});
+                from = to;
+            }
+        }
     }
     if (c == size()) {
         actualCursor = resultSize;

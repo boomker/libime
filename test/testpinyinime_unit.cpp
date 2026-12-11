@@ -337,6 +337,24 @@ void testGroupedSyllableConfirmation(PinyinIME &ime) {
     FCITX_ASSERT(!c.cancelSyllable());
 }
 
+void testPreeditSyllableRanges(PinyinIME &ime) {
+    PinyinContext c(&ime);
+    c.setUseShuangpin(true);
+    c.type("bd'ni");
+    std::vector<PinyinPreeditSyllable> syllables;
+    for (const auto mode :
+         {PinyinPreeditMode::RawText, PinyinPreeditMode::Pinyin}) {
+        const auto preedit = c.preeditWithCursor(mode, &syllables);
+        FCITX_ASSERT(preedit == c.preeditWithCursor(mode));
+        FCITX_ASSERT(syllables.size() == 2);
+        FCITX_ASSERT(syllables[0].from == 0 && syllables[0].to == 2);
+        FCITX_ASSERT(syllables[1].from == 3 && syllables[1].to == 5);
+        FCITX_ASSERT(syllables[0].text ==
+                     (mode == PinyinPreeditMode::RawText ? "bd" : "bai"));
+        FCITX_ASSERT(syllables[1].text == "ni");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -360,6 +378,7 @@ int main() {
     testGroupedShuangpin(ime);
     testGroupedShuangpinWithCorrection(ime);
     testGroupedSyllableConfirmation(ime);
+    testPreeditSyllableRanges(ime);
 
     return 0;
 }
