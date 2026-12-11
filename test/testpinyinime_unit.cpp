@@ -222,6 +222,7 @@ void testGroupedSyllableConfirmation(PinyinIME &ime) {
     ime.dict()->addWord(PinyinDictionary::UserDict, "bi'hua", "比划");
     ime.dict()->addWord(PinyinDictionary::UserDict, "bi'ni", "比你");
     ime.dict()->addWord(PinyinDictionary::UserDict, "ni'ni", "你你");
+    ime.dict()->addWord(PinyinDictionary::UserDict, "ni'hua", "你划");
 
     PinyinContext c(&ime);
     c.setUseShuangpin(true);
@@ -230,23 +231,53 @@ void testGroupedSyllableConfirmation(PinyinIME &ime) {
     const auto before = c.candidateSet();
     FCITX_ASSERT(before.contains("你好"));
     FCITX_ASSERT(c.nextSyllableOffset() == 0);
-    FCITX_ASSERT(!c.selectSyllable(2, 4, hao));
+    std::vector<PinyinPreeditSyllable> syllables;
+    const auto rawPreedit = c.preeditWithCursor(PinyinPreeditMode::RawText);
+    const auto annotatedPreedit =
+        c.preeditWithCursor(PinyinPreeditMode::RawText, &syllables);
+    FCITX_ASSERT(annotatedPreedit == rawPreedit);
+    FCITX_ASSERT(syllables.size() == 2);
+    FCITX_ASSERT(syllables[0].from == 0 && syllables[0].to == 2 &&
+                 syllables[0].text == "bi");
+    FCITX_ASSERT(syllables[1].from == 2 && syllables[1].to == 4 &&
+                 syllables[1].text == "hx");
     FCITX_ASSERT(!c.selectSyllable(0, 4, bi));
     FCITX_ASSERT(!c.selectSyllable(0, 2, hao));
+    FCITX_ASSERT(!c.selectSyllable(1, 3, bi));
+    FCITX_ASSERT(c.selectSyllable(2, 4, hao));
+    FCITX_ASSERT(c.nextSyllableOffset() == 0);
+    FCITX_ASSERT(c.syllableSelected(2, 4));
     FCITX_ASSERT(c.selectSyllable(0, 2, bi));
     FCITX_ASSERT(c.userInput() == "bihx");
-    FCITX_ASSERT(c.nextSyllableOffset() == 2);
+    FCITX_ASSERT(c.nextSyllableOffset() == 4);
     FCITX_ASSERT(!c.candidateSet().contains("你好"));
     FCITX_ASSERT(c.candidateSet().contains("比好"));
-    FCITX_ASSERT(c.candidateSet().contains("比划"));
+    FCITX_ASSERT(!c.candidateSet().contains("比划"));
     FCITX_ASSERT(!c.selectSyllable(0, 2, bi));
-    FCITX_ASSERT(c.selectSyllable(2, 4, hua));
-    FCITX_ASSERT(c.nextSyllableOffset() == 4);
-    FCITX_ASSERT(c.candidateSet().contains("比划"));
-    FCITX_ASSERT(!c.candidateSet().contains("比好"));
+    FCITX_ASSERT(!c.selectSyllable(2, 4, hua));
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.nextSyllableOffset() == 0);
+    FCITX_ASSERT(c.syllableSelected(2, 4));
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.nextSyllableOffset() == 0);
+    FCITX_ASSERT(!c.syllableSelected(2, 4));
+    FCITX_ASSERT(c.candidateSet() == before);
+
+    // Out-of-order history is invalidated by editing only the affected range.
+    c.selectSyllable(2, 4, hao);
+    c.selectSyllable(0, 2, bi);
+    c.erase(3, 4);
+    FCITX_ASSERT(c.syllableSelected(0, 2));
+    FCITX_ASSERT(!c.syllableSelected(2, 4));
+    FCITX_ASSERT(c.nextSyllableOffset() == 2);
+
+    c.clear();
+    c.type("bihx");
+    c.selectSyllable(2, 4, hao);
+    c.selectSyllable(0, 2, bi);
     for (size_t i = 0; i < c.candidates().size(); i++) {
         const auto pinyin = c.candidateFullPinyin(i);
-        FCITX_ASSERT(pinyin == "bi" || pinyin == "bi'hua") << pinyin;
+        FCITX_ASSERT(pinyin == "bi" || pinyin == "bi'hao") << pinyin;
     }
 
     // Newly typed keys are removed before the last confirmation is undone.
@@ -255,11 +286,11 @@ void testGroupedSyllableConfirmation(PinyinIME &ime) {
     c.backspace();
     FCITX_ASSERT(c.userInput() == "bihx");
     FCITX_ASSERT(c.cancelSyllable());
-    FCITX_ASSERT(c.nextSyllableOffset() == 2);
+    FCITX_ASSERT(c.nextSyllableOffset() == 0);
     FCITX_ASSERT(c.candidateSet().contains("比好"));
     FCITX_ASSERT(c.cancelSyllable());
     FCITX_ASSERT(c.nextSyllableOffset() == 0);
-    FCITX_ASSERT(c.candidateSet() == before);
+    FCITX_ASSERT(c.candidateSet().contains("你好"));
     FCITX_ASSERT(!c.cancelSyllable());
 
     // Repeated input keys must not reuse a different position's reading.
@@ -309,6 +340,54 @@ void testGroupedSyllableConfirmation(PinyinIME &ime) {
     FCITX_ASSERT(c.cancelSyllable());
     FCITX_ASSERT(c.nextSyllableOffset() == 0);
 
+    // Backspace undoes the latest pending confirmation even when a newer
+    // confirmation has already been consumed by a selected Chinese word.
+    c.clear();
+    c.type("bihx");
+    FCITX_ASSERT(c.selectSyllable(2, 4, hua));
+    FCITX_ASSERT(c.selectSyllable(0, 2, bi));
+    selectCandidate(c, "比");
+    FCITX_ASSERT(c.selectedLength() == 2);
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.userInput() == "bihx");
+    FCITX_ASSERT(c.selectedSentence() == "比");
+    FCITX_ASSERT(c.syllableSelected(0, 2));
+    FCITX_ASSERT(!c.syllableSelected(2, 4));
+    FCITX_ASSERT(c.nextSyllableOffset() == 2);
+    FCITX_ASSERT(c.candidateSet().contains("好"));
+    FCITX_ASSERT(!c.cancelSyllable());
+    c.cancel();
+    FCITX_ASSERT(c.selectedLength() == 0);
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(!c.syllableSelected(0, 2));
+    FCITX_ASSERT(c.nextSyllableOffset() == 0);
+
+    // A tail can be confirmed before the next pair after a selected word.
+    c.clear();
+    c.type("bi'bihx");
+    selectCandidate(c, "比");
+    FCITX_ASSERT(c.selectedLength() == 2);
+    FCITX_ASSERT(c.selectSyllable(5, 7, hua));
+    FCITX_ASSERT(c.nextSyllableOffset() == 3);
+    FCITX_ASSERT(c.selectSyllable(3, 5, ni));
+    FCITX_ASSERT(c.nextSyllableOffset() == 7);
+    FCITX_ASSERT(c.candidateSet().contains("你划"));
+    const auto selectedPreedit =
+        c.preeditWithCursor(PinyinPreeditMode::RawText, &syllables);
+    FCITX_ASSERT(selectedPreedit ==
+                 c.preeditWithCursor(PinyinPreeditMode::RawText));
+    FCITX_ASSERT(syllables.size() == 2);
+    FCITX_ASSERT(syllables[0].from == 3 && syllables[0].to == 5);
+    FCITX_ASSERT(syllables[1].from == 5 && syllables[1].to == 7);
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.nextSyllableOffset() == 3);
+    FCITX_ASSERT(c.syllableSelected(5, 7));
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.nextSyllableOffset() == 3);
+    c.clear();
+    c.preeditWithCursor(PinyinPreeditMode::RawText, &syllables);
+    FCITX_ASSERT(syllables.empty());
+
     // Confirming a single initial fixes its boundary before new keys arrive.
     c.clear();
     c.type("b");
@@ -355,6 +434,78 @@ void testPreeditSyllableRanges(PinyinIME &ime) {
     }
 }
 
+void testPinyinSyllableConfirmation(PinyinIME &ime) {
+    ime.setFuzzyFlags(PinyinFuzzyFlag::Inner);
+    ime.dict()->addWord(PinyinDictionary::UserDict, "xian", "先");
+    ime.dict()->addWord(PinyinDictionary::UserDict, "xi'an", "西安");
+    ime.dict()->addWord(PinyinDictionary::UserDict, "xi", "西");
+    ime.dict()->addWord(PinyinDictionary::UserDict, "an", "安");
+    const PinyinSyllable xi(PinyinInitial::X, PinyinFinal::I);
+    const PinyinSyllable an(PinyinInitial::Zero, PinyinFinal::AN);
+    const PinyinSyllable xian(PinyinInitial::X, PinyinFinal::IAN);
+    PinyinContext c(&ime);
+    c.type("xian");
+    const auto before = c.candidateSet();
+    FCITX_ASSERT(before.contains("先"));
+    FCITX_ASSERT(before.contains("西安"));
+
+    // The tail fixes a competing split before its first syllable is chosen.
+    FCITX_ASSERT(!c.selectSyllable(1, 4, an));
+    FCITX_ASSERT(c.selectSyllable(2, 4, an));
+    FCITX_ASSERT(c.nextSyllableOffset() == 0);
+    FCITX_ASSERT(!c.candidateSet().contains("先"));
+    FCITX_ASSERT(c.candidateSet().contains("西安"));
+    FCITX_ASSERT(!c.selectSyllable(0, 4, xian));
+    FCITX_ASSERT(c.selectSyllable(0, 2, xi));
+    FCITX_ASSERT(c.userInput() == "xian");
+    FCITX_ASSERT(c.nextSyllableOffset() == 4);
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.syllableSelected(2, 4));
+    FCITX_ASSERT(!c.syllableSelected(0, 2));
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.candidateSet() == before);
+
+    // A selected Chinese prefix consumes only its own confirmation; the
+    // pending tail still undoes before unselecting that word.
+    FCITX_ASSERT(c.selectSyllable(2, 4, an));
+    FCITX_ASSERT(c.selectSyllable(0, 2, xi));
+    selectCandidate(c, "西");
+    FCITX_ASSERT(c.selectedLength() == 2);
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.selectedSentence() == "西");
+    FCITX_ASSERT(c.syllableSelected(0, 2));
+    FCITX_ASSERT(!c.syllableSelected(2, 4));
+    FCITX_ASSERT(c.nextSyllableOffset() == 2);
+    FCITX_ASSERT(!c.cancelSyllable());
+    c.cancel();
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.candidateSet() == before);
+
+    // Long fuzzy syllables and explicit separators share the same range and
+    // chronological undo rules as exact full-pinyin readings.
+    ime.setFuzzyFlags(PinyinFuzzyFlag::IAN_IANG);
+    ime.dict()->addWord(PinyinDictionary::UserDict, "xiang'an", "香安");
+    const PinyinSyllable xiang(PinyinInitial::X, PinyinFinal::IANG);
+    c.clear();
+    c.type("xian'an");
+    FCITX_ASSERT(c.candidateSet().contains("香安"));
+    FCITX_ASSERT(!c.selectSyllable(0, 5, xiang));
+    FCITX_ASSERT(c.selectSyllable(5, 7, an));
+    FCITX_ASSERT(c.selectSyllable(0, 4, xiang));
+    FCITX_ASSERT(c.nextSyllableOffset() == 7);
+    FCITX_ASSERT(c.userInput() == "xian'an");
+    FCITX_ASSERT(c.candidateSet().contains("香安"));
+    FCITX_ASSERT(!c.candidateSet().contains("西安"));
+    c.type("a");
+    FCITX_ASSERT(!c.cancelSyllable());
+    c.backspace();
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.syllableSelected(5, 7));
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(!c.cancelSyllable());
+    ime.setFuzzyFlags(PinyinFuzzyFlag::None);
+}
+
 } // namespace
 
 int main() {
@@ -379,6 +530,7 @@ int main() {
     testGroupedShuangpinWithCorrection(ime);
     testGroupedSyllableConfirmation(ime);
     testPreeditSyllableRanges(ime);
+    testPinyinSyllableConfirmation(ime);
 
     return 0;
 }

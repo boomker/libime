@@ -67,7 +67,9 @@ public:
     /// First unconfirmed syllable in the original input, skipping separators
     /// and the prefix already selected as Chinese words.
     size_t nextSyllableOffset() const;
-    /// Confirm the next shuangpin syllable without replacing its input keys.
+    /// Whether this exact input range has already been confirmed.
+    bool syllableSelected(size_t from, size_t to) const;
+    /// Confirm a pinyin or shuangpin syllable without replacing its input keys.
     bool selectSyllable(size_t from, size_t to, PinyinSyllable syllable);
     /// Undo the last confirmation at the input end, after subsequent input
     /// has been removed. Word selections must be cancelled separately.
@@ -79,7 +81,6 @@ public:
     /// Results consume the entire unselected input and are bounded to three.
     std::vector<ShuangpinRecoveryCandidate>
     shuangpinRecoveryCandidates(size_t limit = 3) const;
-
 
     void erase(size_t from, size_t to) override;
     void setCursor(size_t pos) override;

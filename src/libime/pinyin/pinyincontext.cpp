@@ -198,11 +198,9 @@ public:
     }
 
     void discardSyllablesFrom(size_t pos) {
-        const auto first = std::ranges::find_if(
-            selectedSyllables_,
-            [pos](const auto &syllable) { return syllable.to > pos; });
-        if (first != selectedSyllables_.end()) {
-            selectedSyllables_.erase(first, selectedSyllables_.end());
+        if (std::erase_if(selectedSyllables_, [pos](const auto &syllable) {
+                return syllable.to > pos;
+            })) {
             resetMatching();
         }
     }
@@ -701,28 +699,62 @@ PinyinContext::shuangpinProfile() const {
 size_t PinyinContext::nextSyllableOffset() const {
     FCITX_D();
     auto offset = selectedLength();
-    if (!d->selectedSyllables_.empty()) {
-        offset = std::max(offset, d->selectedSyllables_.back().to);
-    }
-    while (offset < size() && userInput()[offset] == '\'') {
-        offset++;
+    while (offset < size()) {
+        if (userInput()[offset] == '\'') {
+            ++offset;
+            continue;
+        }
+        const auto selected = std::ranges::find(d->selectedSyllables_, offset,
+                                                &SelectedSyllable::from);
+        if (selected == d->selectedSyllables_.end()) {
+            break;
+        }
+        offset = selected->to;
     }
     return offset;
+}
+
+bool PinyinContext::syllableSelected(size_t from, size_t to) const {
+    FCITX_D();
+    return std::ranges::any_of(
+        d->selectedSyllables_,
+        [from, to](const auto &s) { return s.from == from && s.to == to; });
 }
 
 bool PinyinContext::selectSyllable(size_t from, size_t to,
                                    PinyinSyllable syllable) {
     FCITX_D();
-    if (!useShuangpin() || from != nextSyllableOffset() || from >= to ||
-        to > size() || to - from > 2) {
+    if (from < selectedLength() || from >= to || to > size() ||
+        (useShuangpin() && to - from > 2)) {
         return false;
+    }
+    if (std::ranges::any_of(d->selectedSyllables_, [from, to](const auto &s) {
+            return from < s.to && to > s.from;
+        })) {
+        return false;
+    }
+    if (!useShuangpin() || from != nextSyllableOffset()) {
+        const auto start = selectedLength();
+        const auto &nodes = d->segs_.nodes(from - start);
+        if (std::ranges::none_of(nodes, [start, to](const auto &node) {
+                return std::ranges::any_of(
+                    node.nexts(), [start, to](const auto &next) {
+                        return start + next.index() == to;
+                    });
+            })) {
+            return false;
+        }
     }
     const auto input = std::string_view(userInput()).substr(from, to - from);
     if (input.find('\'') != std::string_view::npos) {
         return false;
     }
-    const auto matches = PinyinEncoder::shuangpinToSyllablesWithFuzzyFlags(
-        input, *shuangpinProfile(), fuzzyFlags());
+    const auto matches =
+        useShuangpin()
+            ? PinyinEncoder::shuangpinToSyllablesWithFuzzyFlags(
+                  input, *shuangpinProfile(), fuzzyFlags())
+            : PinyinEncoder::stringToSyllablesWithFuzzyFlags(
+                  input, d->matchState_.correctionProfile().get(), fuzzyFlags());
     const auto valid =
         std::ranges::any_of(matches, [&syllable](const auto &initial) {
             return initial.first == syllable.initial() &&
@@ -745,11 +777,15 @@ bool PinyinContext::cancelSyllable() {
     if (d->selectedSyllables_.empty() || cursor() != size()) {
         return false;
     }
-    const auto &last = d->selectedSyllables_.back();
-    if (last.from < selectedLength() || last.input != userInput()) {
+    const auto last = std::find_if(
+        d->selectedSyllables_.rbegin(), d->selectedSyllables_.rend(),
+        [this](const auto &syllable) {
+            return syllable.from >= selectedLength();
+        });
+    if (last == d->selectedSyllables_.rend() || last->input != userInput()) {
         return false;
     }
-    d->selectedSyllables_.pop_back();
+    d->selectedSyllables_.erase(std::next(last).base());
     d->resetMatching();
     update();
     return true;
@@ -1240,49 +1276,50 @@ void PinyinContext::update() {
             d->resetMatching();
         }
         d->abbreviationEnabled_ = abbreviationEnabled;
+        const auto spProfile = d->matchState_.shuangpinProfile();
+        const auto parse = [&](size_t from, size_t to) {
+            const auto input = userInput().substr(from, to - from);
+            return spProfile
+                       ? PinyinEncoder::parseUserShuangpin(
+                             input, *spProfile, fuzzyFlags(),
+                             d->ime_->partialSpLength())
+                       : PinyinEncoder::parseUserPinyin(
+                             input, d->matchState_.correctionProfile().get(),
+                             fuzzyFlags());
+        };
         SegmentGraph newGraph;
-        if (auto spProfile = d->matchState_.shuangpinProfile()) {
-            if (d->selectedSyllables_.empty()) {
-                newGraph = PinyinEncoder::parseUserShuangpin(
-                    userInput().substr(start), *spProfile, fuzzyFlags(),
-                    d->ime_->partialSpLength());
-            } else {
-                newGraph = SegmentGraph(userInput().substr(start));
-                auto appendUnconfirmed = [&](size_t from, size_t to) {
-                    if (from == to) {
-                        return;
-                    }
-                    auto part = PinyinEncoder::parseUserShuangpin(
-                        userInput().substr(from, to - from), *spProfile,
-                        fuzzyFlags(), d->ime_->partialSpLength());
-                    for (size_t i = 0; i < part.size(); i++) {
-                        for (const auto &node : part.nodes(i)) {
-                            for (const auto &next : node.nexts()) {
-                                newGraph.addNext(from - start + node.index(),
-                                                 from - start + next.index());
-                            }
+        if (d->selectedSyllables_.empty()) {
+            newGraph = parse(start, size());
+        } else {
+            newGraph = SegmentGraph(userInput().substr(start));
+            const auto appendUnconfirmed = [&](size_t from, size_t to) {
+                if (from == to) {
+                    return;
+                }
+                const auto part = parse(from, to);
+                for (size_t i = 0; i < part.size(); i++) {
+                    for (const auto &node : part.nodes(i)) {
+                        for (const auto &next : node.nexts()) {
+                            newGraph.addNext(from - start + node.index(),
+                                             from - start + next.index());
                         }
                     }
-                };
-                auto offset = start;
-                for (const auto &selected : d->selectedSyllables_) {
-                    if (selected.from < start) {
-                        continue;
-                    }
-                    appendUnconfirmed(offset, selected.from);
-                    // A confirmed partial syllable remains a separate segment
-                    // when more keys are appended, like an apostrophe
-                    // separator.
-                    newGraph.addNext(selected.from - start,
-                                     selected.to - start);
-                    offset = selected.to;
                 }
-                appendUnconfirmed(offset, size());
+            };
+            auto offset = start;
+            auto ordered = d->selectedSyllables_;
+            std::ranges::sort(ordered, {}, &SelectedSyllable::from);
+            for (const auto &selected : ordered) {
+                if (selected.from < start) {
+                    continue;
+                }
+                appendUnconfirmed(offset, selected.from);
+                // A confirmation fixes its segment even if another reading
+                // could span it, or more keys are appended afterward.
+                newGraph.addNext(selected.from - start, selected.to - start);
+                offset = selected.to;
             }
-        } else {
-            newGraph = PinyinEncoder::parseUserPinyin(
-                userInput().substr(start),
-                d->matchState_.correctionProfile().get(), fuzzyFlags());
+            appendUnconfirmed(offset, size());
         }
         d->segs_.merge(
             newGraph,
