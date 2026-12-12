@@ -69,6 +69,8 @@ public:
     size_t nextSyllableOffset() const;
     /// Whether this exact input range has already been confirmed.
     bool syllableSelected(size_t from, size_t to) const;
+    /// Whether any confirmed syllable overlaps this input range.
+    bool hasSelectedSyllable(size_t from, size_t to) const;
     /// Confirm a pinyin or shuangpin syllable without replacing its input keys.
     bool selectSyllable(size_t from, size_t to, PinyinSyllable syllable);
     /// Undo the last confirmation at the input end, after subsequent input

@@ -205,6 +205,12 @@ public:
         }
     }
 
+    void refreshSelectedSyllableInputs(std::string_view input) {
+        for (auto &syllable : selectedSyllables_) {
+            syllable.input.assign(input);
+        }
+    }
+
     size_t alignCursorToNextSegment() const {
         FCITX_Q();
         auto currentCursor = q->cursor();
@@ -721,6 +727,13 @@ bool PinyinContext::syllableSelected(size_t from, size_t to) const {
         [from, to](const auto &s) { return s.from == from && s.to == to; });
 }
 
+bool PinyinContext::hasSelectedSyllable(size_t from, size_t to) const {
+    FCITX_D();
+    return std::ranges::any_of(
+        d->selectedSyllables_,
+        [from, to](const auto &s) { return s.from < to && s.to > from; });
+}
+
 bool PinyinContext::selectSyllable(size_t from, size_t to,
                                    PinyinSyllable syllable) {
     FCITX_D();
@@ -1023,9 +1036,13 @@ bool PinyinContext::typeImpl(const char *s, size_t length) {
     }
     auto changed = cancelTill(cursor());
     const auto insertion = cursor();
+    const bool append = insertion == size();
     const auto typed = InputBuffer::typeImpl(s, length);
     if (typed) {
         d->discardSyllablesFrom(insertion);
+        if (!append) {
+            d->refreshSelectedSyllableInputs(userInput());
+        }
     }
     changed = typed || changed;
     if (changed) {
@@ -1053,6 +1070,7 @@ void PinyinContext::erase(size_t from, size_t to) {
         cancelTill(from);
     }
     InputBuffer::erase(from, to);
+    d->refreshSelectedSyllableInputs(userInput());
 
     if (!empty()) {
         update();
@@ -1282,7 +1300,7 @@ void PinyinContext::update() {
             return spProfile
                        ? PinyinEncoder::parseUserShuangpin(
                              input, *spProfile, fuzzyFlags(),
-                             d->ime_->partialSpLength())
+                             abbreviationEnabled ? size_t{2} : size_t{0})
                        : PinyinEncoder::parseUserPinyin(
                              input, d->matchState_.correctionProfile().get(),
                              fuzzyFlags());
