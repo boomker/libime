@@ -1024,13 +1024,22 @@ void testBestAbbreviationAcrossLengthsAndLimits() {
     expectBestAbbreviation(c, "为什么");
     expectOrdinaryScoreOrder(c);
 
-    // Grouped profiles retain their old scoring and have no 26-key metadata.
+    // The grouped layout also ranks by score, without a reserved abbreviation.
     const auto source = ime->shuangpinProfile();
     std::unordered_map<char, char> identity;
     for (char key = 'a'; key <= 'z'; ++key) identity.emplace(key, key);
     c.setShuangpinProfile(std::make_shared<ShuangpinProfile>(*source, identity));
     c.type("wum");
+    expectFirst(c, "为什么呢");
+    FCITX_ASSERT(c.candidateSet().contains("为什么"));
+    expectOrdinaryScoreOrder(c);
+    // With a stronger dictionary weight the abbreviation can also win on score.
+    c.clear();
+    ime->dict()->addWord(PinyinDictionary::SystemDict, "wei'shen'me", "为什么", 20);
+    c.type("wum");
     expectFirst(c, "为什么");
+    expectOrdinaryScoreOrder(c);
+    expectCompleteRawPreedit(c);
     FCITX_ASSERT(std::ranges::none_of(c.candidates(), [&c](const auto &candidate) {
         return c.isShuangpinAbbreviation(candidate) ||
                c.isBestShuangpinAbbreviation(candidate);

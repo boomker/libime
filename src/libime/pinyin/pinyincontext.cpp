@@ -244,26 +244,6 @@ public:
         candidatesToCursorSet_.clear();
     }
 
-    // Whether the whole input can be parsed as valid 2-key shuangpin
-    // syllables. If so, partial shuangpin should not be promoted.
-    bool hasFullShuangpinParse() const {
-        std::vector<bool> reachable(segs_.size() + 1, false);
-        reachable[0] = true;
-        for (size_t i = 0; i < segs_.size(); i++) {
-            if (!reachable[i]) {
-                continue;
-            }
-            for (const auto &node : segs_.nodes(i)) {
-                for (const auto &next : node.nexts()) {
-                    if (next.index() - node.index() == 2) {
-                        reachable[next.index()] = true;
-                    }
-                }
-            }
-        }
-        return reachable[segs_.size()];
-    }
-
     // A candidate that consumes the whole input with one key per segment,
     // i.e. the bare initial abbreviation.
     bool isPartialShuangpinCandidate(const SentenceResult &candidate) const {
@@ -342,69 +322,6 @@ public:
             }
         }
         return true;
-    }
-
-    // Retain the existing grouped-keyboard policy. Ordinary 26-key shuangpin
-    // uses one score order and a frontend reservation instead of promotion.
-    std::optional<CandidateDedupByPinyin> preferredGroupedShuangpin() const {
-        FCITX_Q();
-        if (candidates_.empty() || !q->useShuangpin() ||
-            usesOrdinaryShuangpinRanking() || !selectedSyllables_.empty() ||
-            needCandidatesToCursor() ||
-            !q->fuzzyFlags().test(PinyinFuzzyFlag::PartialSp)) {
-            return std::nullopt;
-        }
-        const std::string &keys = segs_.data();
-        if (ime_->partialSpLength() == 0 ||
-            keys.size() < ime_->partialSpLength() ||
-            keys.find('\'') != std::string::npos || hasFullShuangpinParse()) {
-            return std::nullopt;
-        }
-        const SentenceResult *bestPartial = nullptr;
-        const SentenceResult *bestLearned = nullptr;
-        for (const auto &candidate : candidates_) {
-            if (hasCorrection(candidate)) {
-                continue;
-            }
-            if (isPartialShuangpinCandidate(candidate) &&
-                (!bestPartial || candidate.score() > bestPartial->score())) {
-                bestPartial = &candidate;
-            }
-            // Normal committed history provides persistence and respects the
-            // engine's learning switch. Two uses of the same two-Han word
-            // override the abbreviation's initial preference.
-            if (candidate.size() != 1 ||
-                candidateSelectTo(candidate) != segs_.size()) {
-                continue;
-            }
-            const auto *node = candidate.sentence().front();
-            const auto &pinyin = node->as<PinyinLatticeNode>().encodedPinyin();
-            const auto &word = node->word();
-            if (node->from()->index() != 0 || pinyin.size() != 4 ||
-                fcitx::utf8::length(word) != 2 ||
-                ime_->model()->history().rawUnigramFrequency({word, pinyin}) <
-                    2) {
-                continue;
-            }
-            const auto characters = fcitx::utf8::MakeUTF8StringViewRange(word);
-            const bool isHan = std::all_of(
-                characters.begin(), characters.end(), [](auto character) {
-                    const auto code = fcitx::utf8::getChar(character);
-                    return (code >= 0x3400 && code <= 0x4DBF) ||
-                           (code >= 0x4E00 && code <= 0x9FFF) ||
-                           (code >= 0xF900 && code <= 0xFAFF) ||
-                           (code >= 0x20000 && code <= 0x3FFFF);
-                });
-            if (isHan &&
-                (!bestLearned || candidate.score() > bestLearned->score())) {
-                bestLearned = &candidate;
-            }
-        }
-        if (!bestPartial) {
-            return std::nullopt;
-        }
-        return candidateDedupByPinyin(bestLearned ? *bestLearned
-                                                  : *bestPartial);
     }
 
     void updateCandidatesToCursor() const {
@@ -1459,7 +1376,7 @@ void PinyinContext::update() {
                 });
             }
         }
-        if (ordinaryShuangpin) {
+        if (useShuangpin()) {
             // N-best includes EOS, while appended dictionary paths used to
             // omit it. Replay each represented path once from the same model
             // state: this also handles N-best's alternative predecessor paths.
@@ -1498,6 +1415,12 @@ void PinyinContext::update() {
             }
             std::stable_sort(d->candidates_.begin(), d->candidates_.end(),
                              std::greater<>());
+            beginSize = 0;
+        } else {
+            std::sort(d->candidates_.begin() + beginSize, d->candidates_.end(),
+                      std::greater<>());
+        }
+        if (ordinaryShuangpin) {
             for (const auto &candidate : d->candidates_) {
                 if (d->isOrdinaryShuangpinAbbreviation(candidate)) {
                     d->bestAbbreviation_ = candidateDedupByPinyin(candidate);
@@ -1505,17 +1428,6 @@ void PinyinContext::update() {
                     break;
                 }
             }
-        } else {
-            std::sort(d->candidates_.begin() + beginSize, d->candidates_.end(),
-                      std::greater<>());
-        }
-        const auto preferred = ordinaryShuangpin
-                                   ? d->bestAbbreviation_
-                                   : d->preferredGroupedShuangpin();
-        if (ordinaryShuangpin) {
-            // A single ranked stream has no positional N-best exemption. The
-            // reserved abbreviation remains inside the configured word budget.
-            beginSize = 0;
         }
         {
             size_t index = 0;
@@ -1524,15 +1436,8 @@ void PinyinContext::update() {
             const auto limit = d->ime_->wordCandidateLimit();
             const auto partialLongWordCandidateLimit =
                 d->ime_->partialLongWordCandidateLimit();
-            // Reserve one ordinary word slot for the preferred candidate,
-            // while retaining the original n-best exemptions.
-            bool reservePreferred =
-                limit && preferred &&
-                std::none_of(
-                    d->candidates_.begin(), d->candidates_.begin() + beginSize,
-                    [&preferred](const auto &candidate) {
-                        return candidateDedupByPinyin(candidate) == *preferred;
-                    });
+            const auto &preferred = d->bestAbbreviation_;
+            bool reservePreferred = preferred.has_value();
             std::unordered_set<CandidateDedupByPinyin,
                                CandidateDedupByPinyinHash>
                 duplicateByPinyin;
@@ -1598,16 +1503,6 @@ void PinyinContext::update() {
                     duplicateByRange.insert(std::move(byRange));
                     return false;
                 });
-        }
-
-        if (preferred && !ordinaryShuangpin) {
-            auto it = std::ranges::find_if(
-                d->candidates_, [&preferred](const auto &candidate) {
-                    return candidateDedupByPinyin(candidate) == *preferred;
-                });
-            if (it != d->candidates_.end()) {
-                std::rotate(d->candidates_.begin(), it, std::next(it));
-            }
         }
 
         d->candidatesToCursorNeedUpdate_ = true;
