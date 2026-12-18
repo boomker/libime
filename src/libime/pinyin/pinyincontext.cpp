@@ -1279,66 +1279,69 @@ void PinyinContext::update() {
         const auto *bos = &graph.start();
 
         auto beginSize = d->candidates_.size();
+        const auto distancePenalty =
+            d->ime_->model()->unknownPenalty() / PINYIN_DISTANCE_PENALTY_FACTOR;
+        // distanceToEnd follows the first successor of each node. Its distance
+        // is already available when visiting indices in reverse order.
+        std::vector<size_t> distances(graph.size() + 1, 0);
         for (size_t i = graph.size(); i > 0; i--) {
+            const auto *graphNode = graph.getNode(i);
+            if (!graphNode) {
+                continue;
+            }
+            if (i < graph.size()) {
+                const auto *next = graphNode->firstNext();
+                assert(next);
+                const auto nextIndex = next->index();
+                assert(nextIndex > i && nextIndex <= graph.size());
+                distances[i] = distances[nextIndex] + 1;
+            }
+            const auto adjust =
+                static_cast<float>(distances[i]) * distancePenalty;
+
             float min = 0;
             float max = -std::numeric_limits<float>::max();
-            auto distancePenalty = d->ime_->model()->unknownPenalty() /
-                                   PINYIN_DISTANCE_PENALTY_FACTOR;
 
             // Enumerate over all the lattice node, if from == bos, this is
             // a dictionary word match.
             // Add all words that does not contain pinyin correction.
-            for (const auto &graphNode : graph.nodes(i)) {
-                auto distance = graph.distanceToEnd(graphNode);
-                auto adjust = static_cast<float>(distance) * distancePenalty;
-                for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
-                    if (latticeNode.from() == bos &&
-                        !static_cast<const PinyinLatticeNode &>(latticeNode)
-                             .isCorrection()) {
-                        if (!d->ime_->model()->isNodeUnknown(latticeNode)) {
-                            min = std::min(latticeNode.score(), min);
-                            max = std::max(latticeNode.score(), max);
-                        }
-                        d->candidates_.push_back(
-                            latticeNode.toSentenceResult(adjust));
+            for (const auto &latticeNode : d->lattice_.nodes(graphNode)) {
+                if (latticeNode.from() == bos &&
+                    !static_cast<const PinyinLatticeNode &>(latticeNode)
+                         .isCorrection()) {
+                    if (!d->ime_->model()->isNodeUnknown(latticeNode)) {
+                        min = std::min(latticeNode.score(), min);
+                        max = std::max(latticeNode.score(), max);
                     }
+                    d->candidates_.push_back(
+                        latticeNode.toSentenceResult(adjust));
                 }
             }
 
             // Filter correction word based on score
-            for (const auto &graphNode : graph.nodes(i)) {
-                auto distance = graph.distanceToEnd(graphNode);
-                auto adjust = static_cast<float>(distance) * distancePenalty;
-                for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
-                    if (latticeNode.from() == bos &&
+            for (const auto &latticeNode : d->lattice_.nodes(graphNode)) {
+                if (latticeNode.from() == bos &&
+                    static_cast<const PinyinLatticeNode &>(latticeNode)
+                        .isCorrection()) {
+                    if ((latticeNode.score() > min &&
+                         latticeNode.score() + d->ime_->maxDistance() > max) ||
                         static_cast<const PinyinLatticeNode &>(latticeNode)
-                            .isCorrection()) {
-                        if ((latticeNode.score() > min &&
-                             latticeNode.score() + d->ime_->maxDistance() >
-                                 max) ||
-                            static_cast<const PinyinLatticeNode &>(latticeNode)
-                                    .encodedPinyin()
-                                    .size() <= 2) {
-                            d->candidates_.push_back(
-                                latticeNode.toSentenceResult(adjust));
-                        }
+                                .encodedPinyin()
+                                .size() <= 2) {
+                        d->candidates_.push_back(
+                            latticeNode.toSentenceResult(adjust));
                     }
                 }
             }
 
             // This part is the phrase that's constructable from lattice.
-            for (const auto &graphNode : graph.nodes(i)) {
-                auto distance = graph.distanceToEnd(graphNode);
-                auto adjust = static_cast<float>(distance) * distancePenalty;
-                for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
-                    if (latticeNode.from() != bos &&
-                        latticeNode.score() > min &&
-                        latticeNode.score() + d->ime_->maxDistance() > max &&
-                        !static_cast<const PinyinLatticeNode &>(latticeNode)
-                             .anyCorrectionOnPath()) {
-                        d->candidates_.push_back(
-                            latticeNode.toSentenceResult(adjust));
-                    }
+            for (const auto &latticeNode : d->lattice_.nodes(graphNode)) {
+                if (latticeNode.from() != bos && latticeNode.score() > min &&
+                    latticeNode.score() + d->ime_->maxDistance() > max &&
+                    !static_cast<const PinyinLatticeNode &>(latticeNode)
+                         .anyCorrectionOnPath()) {
+                    d->candidates_.push_back(
+                        latticeNode.toSentenceResult(adjust));
                 }
             }
         }
@@ -1383,12 +1386,6 @@ void PinyinContext::update() {
             const auto endNodes = d->lattice_.nodes(nullptr);
             if (!endNodes.empty()) {
                 const auto &eos = endNodes.front();
-                const auto distancePenalty = d->ime_->model()->unknownPenalty() /
-                                             PINYIN_DISTANCE_PENALTY_FACTOR;
-                // Candidates sharing an endpoint have the same distance. Keep
-                // the graph's first-edge distance, and discard this cache with
-                // the update so edits cannot reuse distances from an old graph.
-                std::vector<std::optional<size_t>> distances(graph.size() + 1);
                 for (auto &candidate : d->candidates_) {
                     State current = state;
                     float score = 0;
@@ -1403,12 +1400,9 @@ void PinyinContext::update() {
                     if (!candidate.sentence().empty()) {
                         const auto *endpoint =
                             candidate.sentence().back()->to();
-                        auto &distance = distances[endpoint->index()];
-                        if (!distance) {
-                            distance = graph.distanceToEnd(*endpoint);
-                        }
                         score +=
-                            static_cast<float>(*distance) * distancePenalty;
+                            static_cast<float>(distances[endpoint->index()]) *
+                            distancePenalty;
                     }
                     candidate.setScore(score);
                 }
