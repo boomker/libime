@@ -987,7 +987,12 @@ void PinyinContext::erase(size_t from, size_t to) {
         cancelTill(from);
     }
     InputBuffer::erase(from, to);
-    d->refreshSelectedSyllableInputs(userInput());
+    // Keep the confirmation snapshot while deleting newly typed input after
+    // selected syllables. Changes before the selected sentence still refresh
+    // the snapshot as before.
+    if (from < selectedLength()) {
+        d->refreshSelectedSyllableInputs(userInput());
+    }
 
     if (!empty()) {
         update();
