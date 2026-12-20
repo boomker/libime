@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <fcitx-utils/log.h>
 #include "libime/core/historybigram.h"
 #include "libime/core/lattice.h"
@@ -281,7 +282,10 @@ void testGroupedSyllableConfirmation(PinyinIME &ime) {
     }
 
     // Newly typed keys are removed before the last confirmation is undone.
-    c.type("b");
+    c.type("bb");
+    FCITX_ASSERT(!c.cancelSyllable());
+    c.backspace();
+    FCITX_ASSERT(c.userInput() == "bihxb");
     FCITX_ASSERT(!c.cancelSyllable());
     c.backspace();
     FCITX_ASSERT(c.userInput() == "bihx");
@@ -292,6 +296,121 @@ void testGroupedSyllableConfirmation(PinyinIME &ime) {
     FCITX_ASSERT(c.nextSyllableOffset() == 0);
     FCITX_ASSERT(c.candidateSet().contains("你好"));
     FCITX_ASSERT(!c.cancelSyllable());
+
+    // Range deletion at the selected boundary preserves the prefix snapshot.
+    c.clear();
+    c.type("bihx");
+    FCITX_ASSERT(c.selectSyllable(2, 4, hua));
+    FCITX_ASSERT(c.selectSyllable(0, 2, bi));
+    selectCandidate(c, "比");
+    c.type("b");
+    FCITX_ASSERT(c.selectedLength() == 2);
+    c.erase(c.selectedLength(), c.size());
+    FCITX_ASSERT(c.selectedSentence() == "比");
+    FCITX_ASSERT(c.syllableSelected(0, 2));
+    FCITX_ASSERT(!c.syllableSelected(2, 4));
+    FCITX_ASSERT(c.nextSyllableOffset() == 2);
+    FCITX_ASSERT(!c.cancelSyllable());
+    c.cancel();
+    FCITX_ASSERT(c.selectedLength() == 0);
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(!c.syllableSelected(0, 2));
+    FCITX_ASSERT(!c.cancelSyllable());
+
+    // A range intersecting the selected sentence invalidates its snapshot.
+    c.clear();
+    c.type("bihx");
+    FCITX_ASSERT(c.selectSyllable(2, 4, hua));
+    FCITX_ASSERT(c.selectSyllable(0, 2, bi));
+    selectCandidate(c, "比");
+    c.erase(1, 2);
+    FCITX_ASSERT(c.selectedSentence().empty());
+    FCITX_ASSERT(!c.syllableSelected(0, 2));
+    FCITX_ASSERT(!c.syllableSelected(2, 4));
+    FCITX_ASSERT(c.nextSyllableOffset() == 0);
+    FCITX_ASSERT(c.userInput() == "bhx");
+    FCITX_ASSERT(!c.cancelSyllable());
+
+    // Deleting an existing tail keeps the surviving prefix undoable.
+    c.clear();
+    c.type("bihxbi");
+    FCITX_ASSERT(c.selectSyllable(0, 2, bi));
+    FCITX_ASSERT(c.selectSyllable(2, 4, hua));
+    c.backspace();
+    FCITX_ASSERT(c.userInput() == "bihxb");
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(!c.syllableSelected(2, 4));
+    c.backspace();
+    FCITX_ASSERT(c.userInput() == "bihx");
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(!c.syllableSelected(0, 2));
+    FCITX_ASSERT(!c.cancelSyllable());
+
+    // Editing the old tail must not make the appended keys undoable.
+    c.clear();
+    c.type("bihxbi");
+    FCITX_ASSERT(c.selectSyllable(0, 2, bi));
+    FCITX_ASSERT(c.selectSyllable(2, 4, hua));
+    c.type("bb");
+    c.erase(4, 5);
+    FCITX_ASSERT(c.userInput() == "bihxibb");
+    FCITX_ASSERT(!c.cancelSyllable());
+    c.backspace();
+    FCITX_ASSERT(!c.cancelSyllable());
+    c.backspace();
+    FCITX_ASSERT(c.userInput() == "bihxi");
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.syllableSelected(0, 2));
+    FCITX_ASSERT(!c.syllableSelected(2, 4));
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(!c.cancelSyllable());
+
+    // Each confirmation retains its own boundary for subsequently typed keys.
+    c.clear();
+    c.type("bi");
+    FCITX_ASSERT(c.selectSyllable(0, 2, bi));
+    c.type("hxbi");
+    FCITX_ASSERT(c.selectSyllable(2, 4, hua));
+    c.erase(4, 6);
+    FCITX_ASSERT(c.userInput() == "bihx");
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(!c.cancelSyllable());
+    c.backspace();
+    FCITX_ASSERT(!c.cancelSyllable());
+    c.backspace();
+    FCITX_ASSERT(c.userInput() == "bi");
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(!c.cancelSyllable());
+
+    // Delete inside, across, and after the original selected-word boundary.
+    for (const auto &range :
+         {std::pair<size_t, size_t>{3, 4}, {3, 5}, {4, 5}}) {
+        c.clear();
+        c.type("bihxbi");
+        FCITX_ASSERT(c.selectSyllable(0, 2, bi));
+        FCITX_ASSERT(c.selectSyllable(2, 4, hua));
+        selectCandidate(c, "比划");
+        FCITX_ASSERT(c.selectedLength() == 4);
+        c.erase(range.first, range.second);
+        FCITX_ASSERT(c.syllableSelected(0, 2));
+        if (range.first < 4) {
+            FCITX_ASSERT(c.selectedLength() == 0);
+            FCITX_ASSERT(c.selectedSentence().empty());
+            FCITX_ASSERT(!c.syllableSelected(2, 4));
+            FCITX_ASSERT(c.nextSyllableOffset() == 2);
+        } else {
+            FCITX_ASSERT(c.selectedLength() == 4);
+            FCITX_ASSERT(c.selectedSentence() == "比划");
+            FCITX_ASSERT(c.syllableSelected(2, 4));
+            FCITX_ASSERT(!c.cancelSyllable());
+            c.cancel();
+            FCITX_ASSERT(c.cancelSyllable());
+        }
+        FCITX_ASSERT(c.cancelSyllable());
+        FCITX_ASSERT(!c.syllableSelected(0, 2));
+        FCITX_ASSERT(c.nextSyllableOffset() == 0);
+        FCITX_ASSERT(!c.cancelSyllable());
+    }
 
     // Repeated input keys must not reuse a different position's reading.
     c.clear();
@@ -389,6 +508,9 @@ void testGroupedSyllableConfirmation(PinyinIME &ime) {
     FCITX_ASSERT(syllables.empty());
 
     // Confirming a single initial fixes its boundary before new keys arrive.
+    // Test boundary matching independently of the asset's candidate ranking.
+    const auto wordCandidateLimit = ime.wordCandidateLimit();
+    ime.setWordCandidateLimit(0);
     c.clear();
     c.type("b");
     FCITX_ASSERT(c.selectSyllable(
@@ -406,6 +528,7 @@ void testGroupedSyllableConfirmation(PinyinIME &ime) {
     c.backspace();
     FCITX_ASSERT(c.userInput() == "b");
     FCITX_ASSERT(c.cancelSyllable());
+    ime.setWordCandidateLimit(wordCandidateLimit);
 
     c.clear();
     c.type("bihx");
