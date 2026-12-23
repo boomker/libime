@@ -218,7 +218,7 @@ public:
         if (currentCursor < start) {
             return start;
         }
-        while (segs_.nodes(currentCursor - start).empty() &&
+        while (!segs_.getNode(currentCursor - start) &&
                currentCursor < q->size()) {
             currentCursor += 1;
         }
@@ -373,12 +373,13 @@ public:
             } else if (sentence.size() > 1) {
                 auto newSentence = sentence;
                 while (!newSentence.empty() &&
-                       candidateSelectTo(candidate) + start > currentCursor) {
+                       newSentence.back()->to()->index() + start >
+                           currentCursor) {
                     newSentence.pop_back();
                 }
                 if (!newSentence.empty()) {
-                    SentenceResult partial(newSentence,
-                                           newSentence.back()->score());
+                    const auto score = newSentence.back()->score();
+                    SentenceResult partial(std::move(newSentence), score);
                     insertCandidate(std::move(partial));
                 }
             }

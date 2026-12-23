@@ -1,4 +1,7 @@
 /*
+ * SPDX-FileCopyrightText: 2026 Shingo <boomker@users.noreply.github.com>
+ * SPDX-FileCopyrightText: 2026 CSSlayer <wengxt@gmail.com>
+ *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #include <algorithm>
@@ -62,6 +65,26 @@ SegmentGraph makeGraph(std::string suffix = {}) {
     graph.addNext(2, 4);
     if (!suffix.empty()) {
         graph.addNext(4, graph.size());
+    }
+    return graph;
+}
+
+SegmentGraph makeRepeatedXianGraph(size_t repeat, std::string suffix = {}) {
+    std::string data;
+    data.reserve(repeat * 4 + suffix.size());
+    for (size_t i = 0; i < repeat; ++i) {
+        data += "xian";
+    }
+    data += suffix;
+    SegmentGraph graph(std::move(data));
+    for (size_t i = 0; i < repeat; ++i) {
+        const size_t base = i * 4;
+        graph.addNext(base, base + 4);
+        graph.addNext(base, base + 2);
+        graph.addNext(base + 2, base + 4);
+    }
+    if (!suffix.empty()) {
+        graph.addNext(repeat * 4, graph.size());
     }
     return graph;
 }
@@ -135,6 +158,48 @@ void testCachedPrefixEdits() {
     }
 }
 
+void testLongConvergingGraph() {
+    PinyinIME ime(std::make_unique<PinyinDictionary>(),
+                  std::make_unique<UserLanguageModel>());
+    ime.setFuzzyFlags(PinyinFuzzyFlag::None);
+    addWords(*ime.dict());
+    PinyinContext context(&ime);
+    PinyinMatchState state(&context);
+
+    // 121 nodes with 30 diamonds, i.e. 2^30 distinct paths through the graph.
+    const auto graph = makeRepeatedXianGraph(30);
+    const auto matches = match(*ime.dict(), graph, {}, &state);
+    FCITX_ASSERT(contains(matches, "先", {0, 4}));
+    FCITX_ASSERT(contains(matches, "西安", {0, 2, 4}));
+    FCITX_ASSERT(contains(matches, "先", {60, 64}));
+    FCITX_ASSERT(contains(matches, "西安", {116, 118, 120}));
+
+    SegmentGraph incrementalGraph;
+    PinyinMatchState incrementalState(&context);
+    for (size_t repeat = 1; repeat <= 30; ++repeat) {
+        for (const auto *suffix : {"xi", ""}) {
+            Nodes retained;
+            for (size_t i = 0; i <= incrementalGraph.size(); ++i) {
+                for (const auto &node : incrementalGraph.nodes(i)) {
+                    retained.insert(&node);
+                }
+            }
+            auto replacement = makeRepeatedXianGraph(repeat, suffix);
+            incrementalGraph.merge(replacement, [&](const Nodes &discarded) {
+                incrementalState.discardNode(discarded);
+                for (const auto *node : discarded) {
+                    retained.erase(node);
+                }
+            });
+            PinyinMatchState freshState(&context);
+            FCITX_ASSERT(
+                match(*ime.dict(), incrementalGraph, retained,
+                      &incrementalState) ==
+                match(*ime.dict(), incrementalGraph, retained, &freshState));
+        }
+    }
+}
+
 void testLongPartialShuangpin() {
     PinyinIME ime(std::make_unique<PinyinDictionary>(),
                   std::make_unique<UserLanguageModel>());
@@ -193,6 +258,7 @@ void testLongPartialShuangpin() {
 int main() {
     testConvergingPaths();
     testCachedPrefixEdits();
+    testLongConvergingGraph();
     testLongPartialShuangpin();
     return 0;
 }
