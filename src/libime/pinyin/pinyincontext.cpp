@@ -12,6 +12,7 @@
 #include <limits>
 #include <list>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -41,6 +42,7 @@
 #include "pinyinencoder.h"
 #include "pinyinime.h"
 #include "pinyinmatchstate.h"
+#include "shuangpinprofile.h"
 
 namespace libime {
 
@@ -90,6 +92,13 @@ struct SelectedPinyin {
     size_t offset_;
     PinyinWordNode word_;
     SelectedPinyinType type_;
+};
+
+struct SelectedSyllable {
+    size_t from;
+    size_t to;
+    PinyinSyllable syllable;
+    std::string input;
 };
 
 struct CandidateDedupByPinyin {
@@ -152,8 +161,21 @@ public:
         : QPtrHolder(q), ime_(ime), matchState_(q) {}
 
     std::vector<std::vector<SelectedPinyin>> selected_;
+    std::vector<SelectedSyllable> selectedSyllables_;
+
+    // Only populated in an isolated recovery decoder. Readings are already
+    // constrained by the original context, including explicit confirmations.
+    struct RecoverySyllables {
+        size_t from;
+        size_t to;
+        MatchedPinyinSyllablesWithFuzzyFlags matches;
+    };
+    std::vector<RecoverySyllables> recoverySyllables_;
 
     bool sp_ = false;
+    bool correctionEnabled_ = true;
+    bool abbreviationEnabled_ = true;
+    std::shared_ptr<const ShuangpinProfile> shuangpinProfile_;
     int maxSentenceLength_ = -1;
     PinyinIME *ime_;
     SegmentGraph segs_;
@@ -161,11 +183,33 @@ public:
     PinyinMatchState matchState_;
     std::vector<SentenceResult> candidates_;
     std::unordered_set<std::string> candidatesSet_;
+    std::optional<CandidateDedupByPinyin> bestAbbreviation_;
+    size_t bestAbbreviationEnd_ = 0;
     mutable bool candidatesToCursorNeedUpdate_ = true;
     mutable std::vector<SentenceResult> candidatesToCursor_;
     mutable std::unordered_set<std::string> candidatesToCursorSet_;
     std::vector<fcitx::ScopedConnection> conn_;
     std::list<PinyinWordNode> contextWords_;
+
+    void resetMatching() {
+        lattice_.clear();
+        matchState_.clear();
+        segs_ = SegmentGraph();
+    }
+
+    void discardSyllablesFrom(size_t pos) {
+        if (std::erase_if(selectedSyllables_, [pos](const auto &syllable) {
+                return syllable.to > pos;
+            })) {
+            resetMatching();
+        }
+    }
+
+    void refreshSelectedSyllableInputs(std::string_view input) {
+        for (auto &syllable : selectedSyllables_) {
+            syllable.input.assign(input);
+        }
+    }
 
     size_t alignCursorToNextSegment() const {
         FCITX_Q();
@@ -191,11 +235,93 @@ public:
     }
 
     void clearCandidates() {
+        bestAbbreviation_.reset();
+        bestAbbreviationEnd_ = 0;
         candidates_.clear();
         candidatesToCursor_.clear();
         candidatesToCursorNeedUpdate_ = false;
         candidatesSet_.clear();
         candidatesToCursorSet_.clear();
+    }
+
+    // A candidate that consumes the whole input with one key per segment,
+    // i.e. the bare initial abbreviation.
+    bool isPartialShuangpinCandidate(const SentenceResult &candidate) const {
+        if (candidate.sentence().empty()) {
+            return false;
+        }
+        const auto &back = candidate.sentence().back();
+        if (candidate.sentence().front()->from()->index() != 0 ||
+            back->to()->index() != segs_.size()) {
+            return false;
+        }
+        for (const auto *node : candidate.sentence()) {
+            const auto &path = node->path();
+            // Long-word completion is not an initial abbreviation.
+            if (node->as<PinyinLatticeNode>().encodedPinyin().size() !=
+                (path.size() - 1) * 2) {
+                return false;
+            }
+            for (size_t i = 1; i < path.size(); i++) {
+                if (path[i]->index() - path[i - 1]->index() != 1) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool usesOrdinaryShuangpinRanking() const {
+        FCITX_Q();
+        const auto profile = q->shuangpinProfile();
+        return q->useShuangpin() && profile && !profile->isGrouped();
+    }
+
+    const SentenceResult *compositionCandidate() const {
+        FCITX_Q();
+        if (usesOrdinaryShuangpinRanking()) {
+            const auto remaining = q->size() - q->selectedLength();
+            if (!remaining) {
+                return nullptr;
+            }
+            // A prefix may win by score; composition boundaries must still
+            // follow a complete path independently of the selection order.
+            const auto full = std::ranges::find_if(
+                candidates_, [remaining](const auto &candidate) {
+                    return !candidate.sentence().empty() &&
+                           candidate.sentence().front()->from()->index() == 0 &&
+                           candidate.sentence().back()->to()->index() == remaining;
+                });
+            if (full != candidates_.end()) {
+                return &*full;
+            }
+        }
+        return candidates_.empty() ? nullptr : &candidates_.front();
+    }
+
+    bool isOrdinaryShuangpinAbbreviation(const SentenceResult &candidate) const {
+        FCITX_Q();
+        if (!usesOrdinaryShuangpinRanking() ||
+            !q->fuzzyFlags().test(PinyinFuzzyFlag::PartialSp) ||
+            ime_->partialSpLength() == 0 ||
+            segs_.size() < ime_->partialSpLength() ||
+            std::ranges::any_of(selectedSyllables_, [q](const auto &syllable) {
+                return syllable.to > q->selectedLength();
+            }) || needCandidatesToCursor() ||
+            segs_.data().find('\'') != std::string::npos ||
+            hasCorrection(candidate) || !isPartialShuangpinCandidate(candidate)) {
+            return false;
+        }
+        for (const auto *node : candidate.sentence()) {
+            const auto &encoded = node->as<PinyinLatticeNode>().encodedPinyin();
+            for (size_t i = 1; i < encoded.size(); i += 2) {
+                if (PinyinEncoder::isFinalLetter(
+                        static_cast<PinyinFinal>(encoded[i]))) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     void updateCandidatesToCursor() const {
@@ -292,6 +418,10 @@ public:
             }
         }
 
+        if (!selectedSyllables_.empty()) {
+            // A selected word changes the offset of the remaining graph.
+            resetMatching();
+        }
         q->update();
     }
 
@@ -443,6 +573,10 @@ PinyinContext::~PinyinContext() {}
 
 void PinyinContext::setUseShuangpin(bool sp) {
     FCITX_D();
+    if (d->sp_ != sp && !d->selectedSyllables_.empty()) {
+        d->selectedSyllables_.clear();
+        d->resetMatching();
+    }
     d->sp_ = sp;
     d->matchState_.clear();
 }
@@ -450,6 +584,337 @@ void PinyinContext::setUseShuangpin(bool sp) {
 bool PinyinContext::useShuangpin() const {
     FCITX_D();
     return d->sp_;
+}
+
+PinyinFuzzyFlags PinyinContext::fuzzyFlags() const {
+    FCITX_D();
+    auto flags = d->ime_->fuzzyFlags();
+    return d->correctionEnabled_ ? flags
+                                 : flags.unset(PinyinFuzzyFlag::Correction);
+}
+
+void PinyinContext::setCorrectionEnabled(bool enabled) {
+    FCITX_D();
+    if (d->correctionEnabled_ == enabled) {
+        return;
+    }
+    d->correctionEnabled_ = enabled;
+    d->resetMatching();
+    update();
+}
+
+void PinyinContext::setShuangpinProfile(
+    std::shared_ptr<const ShuangpinProfile> profile) {
+    FCITX_D();
+    if (d->shuangpinProfile_ == profile) {
+        return;
+    }
+    clear();
+    d->shuangpinProfile_ = std::move(profile);
+}
+
+std::shared_ptr<const ShuangpinProfile>
+PinyinContext::shuangpinProfile() const {
+    FCITX_D();
+    return d->shuangpinProfile_ ? d->shuangpinProfile_
+                                : d->ime_->shuangpinProfile();
+}
+
+size_t PinyinContext::nextSyllableOffset() const {
+    FCITX_D();
+    auto offset = selectedLength();
+    while (offset < size()) {
+        if (userInput()[offset] == '\'') {
+            ++offset;
+            continue;
+        }
+        const auto selected = std::ranges::find(d->selectedSyllables_, offset,
+                                                &SelectedSyllable::from);
+        if (selected == d->selectedSyllables_.end()) {
+            break;
+        }
+        offset = selected->to;
+    }
+    return offset;
+}
+
+bool PinyinContext::syllableSelected(size_t from, size_t to) const {
+    FCITX_D();
+    return std::ranges::any_of(
+        d->selectedSyllables_,
+        [from, to](const auto &s) { return s.from == from && s.to == to; });
+}
+
+bool PinyinContext::hasSelectedSyllable(size_t from, size_t to) const {
+    FCITX_D();
+    return std::ranges::any_of(
+        d->selectedSyllables_,
+        [from, to](const auto &s) { return s.from < to && s.to > from; });
+}
+
+bool PinyinContext::selectSyllable(size_t from, size_t to,
+                                   PinyinSyllable syllable) {
+    FCITX_D();
+    if (from < selectedLength() || from >= to || to > size() ||
+        (useShuangpin() && to - from > 2)) {
+        return false;
+    }
+    if (std::ranges::any_of(d->selectedSyllables_, [from, to](const auto &s) {
+            return from < s.to && to > s.from;
+        })) {
+        return false;
+    }
+    if (!useShuangpin() || from != nextSyllableOffset()) {
+        const auto start = selectedLength();
+        const auto &nodes = d->segs_.nodes(from - start);
+        if (std::ranges::none_of(nodes, [start, to](const auto &node) {
+                return std::ranges::any_of(
+                    node.nexts(), [start, to](const auto &next) {
+                        return start + next.index() == to;
+                    });
+            })) {
+            return false;
+        }
+    }
+    const auto input = std::string_view(userInput()).substr(from, to - from);
+    if (input.find('\'') != std::string_view::npos) {
+        return false;
+    }
+    const auto matches =
+        useShuangpin()
+            ? PinyinEncoder::shuangpinToSyllablesWithFuzzyFlags(
+                  input, *shuangpinProfile(), fuzzyFlags())
+            : PinyinEncoder::stringToSyllablesWithFuzzyFlags(
+                  input, d->matchState_.correctionProfile().get(), fuzzyFlags());
+    const auto valid =
+        std::ranges::any_of(matches, [&syllable](const auto &initial) {
+            return initial.first == syllable.initial() &&
+                   std::ranges::any_of(
+                       initial.second, [&syllable](const auto &final) {
+                           return final.first == syllable.final();
+                       });
+        });
+    if (!valid) {
+        return false;
+    }
+    d->selectedSyllables_.push_back({from, to, syllable, userInput()});
+    d->resetMatching();
+    update();
+    return true;
+}
+
+bool PinyinContext::cancelSyllable() {
+    FCITX_D();
+    if (d->selectedSyllables_.empty() || cursor() != size()) {
+        return false;
+    }
+    const auto last = std::find_if(
+        d->selectedSyllables_.rbegin(), d->selectedSyllables_.rend(),
+        [this](const auto &syllable) {
+            return syllable.from >= selectedLength();
+        });
+    if (last == d->selectedSyllables_.rend() || last->input != userInput()) {
+        return false;
+    }
+    d->selectedSyllables_.erase(std::next(last).base());
+    d->resetMatching();
+    update();
+    return true;
+}
+
+std::vector<ShuangpinRecoveryCandidate>
+PinyinContext::shuangpinRecoveryCandidates(size_t limit) const {
+    FCITX_D();
+    const auto profile = shuangpinProfile();
+    const auto flags = fuzzyFlags();
+    if (!limit || !useShuangpin() || !profile || profile->isGrouped() ||
+        cursor() != size() || !flags.test(PinyinFuzzyFlag::Correction)) {
+        return {};
+    }
+    const auto start = selectedLength();
+    const auto keys = std::string_view(userInput()).substr(start);
+    if (keys.size() < 4 || std::ranges::any_of(keys, [](char c) {
+            return !fcitx::charutils::islower(c) && c != ';' && c != '\'';
+        })) {
+        return {};
+    }
+
+    PinyinContext recovery(d->ime_);
+    auto *temporary = recovery.d_func();
+    temporary->sp_ = true;
+    temporary->shuangpinProfile_ = profile;
+    // Bypass PinyinContext::typeImpl: this buffer is only the helper for the
+    // local lattice below and must not start an ordinary, unconstrained decode.
+    recovery.InputBuffer::typeImpl(keys.data(), keys.size());
+    SegmentGraph graph{std::string(keys)};
+    size_t invalidPairs = 0;
+    size_t syllables = 0;
+    for (size_t from = 0; from < keys.size();) {
+        if (keys[from] == '\'') {
+            auto to = from + 1;
+            while (to < keys.size() && keys[to] == '\'') {
+                ++to;
+            }
+            graph.addNext(from, to);
+            from = to;
+            continue;
+        }
+        if (from + 1 >= keys.size() || keys[from + 1] == '\'' ||
+            ++syllables > 35) {
+            return {};
+        }
+        const auto to = from + 2;
+        const auto pair = keys.substr(from, 2);
+        auto matches = PinyinEncoder::shuangpinToSyllablesWithFuzzyFlags(
+            pair, *profile, flags.unset(PinyinFuzzyFlag::Correction));
+        const auto retainComplete = [](auto &matches) {
+            std::erase_if(matches, [](auto &initial) {
+                std::erase_if(initial.second, [](const auto &final) {
+                    return final.first == PinyinFinal::Invalid;
+                });
+                return initial.first == PinyinInitial::Invalid ||
+                       initial.second.empty();
+            });
+        };
+        retainComplete(matches);
+        if (matches.empty()) {
+            if (++invalidPairs > 2) {
+                return {};
+            }
+            matches = PinyinEncoder::shuangpinToSyllablesWithFuzzyFlags(
+                pair, *profile, flags);
+            retainComplete(matches);
+        }
+        if (matches.empty() ||
+            !constrainSyllables(start + from, start + to, matches) ||
+            matches.empty()) {
+            return {};
+        }
+        temporary->recoverySyllables_.push_back(
+            {from, to, std::move(matches)});
+        graph.addNext(from, to);
+        from = to;
+    }
+    if (!invalidPairs) {
+        return {};
+    }
+
+    // No recovery cache is shared across input, cursor, scheme, confirmation,
+    // or language-model states. Position-dependent dictionary caches are
+    // disabled by hasSyllableConstraints(), just like manual confirmations.
+    Lattice lattice;
+    const auto count = std::min<size_t>(limit, 3);
+    d->ime_->decoder()->decode(lattice, graph, count, state(),
+                               d->ime_->maxDistance(), d->ime_->minPath(),
+                               8, 32, &temporary->matchState_);
+    std::vector<SentenceResult> pool;
+    for (size_t i = 0; i < lattice.sentenceSize(); ++i) {
+        pool.push_back(lattice.sentence(i));
+    }
+    // The decoder's N-best deduplicates text. Also inspect complete lattice
+    // paths so different readings of the same text retain their own identity.
+    const auto endNodes = lattice.nodes(nullptr);
+    if (endNodes.empty()) {
+        return {};
+    }
+    const auto &eos = endNodes.front();
+    for (const auto &node : lattice.nodes(&graph.end())) {
+        State afterEOS;
+        const auto endScore = d->ime_->model()->score(node.state(), eos, afterEOS);
+        pool.push_back(node.toSentenceResult(endScore));
+    }
+    std::stable_sort(pool.begin(), pool.end(), std::greater<>());
+    std::vector<ShuangpinRecoveryCandidate> results;
+    for (const auto &candidate : pool) {
+        if (candidateSelectTo(candidate) != keys.size()) {
+            continue;
+        }
+        auto encoded = sentenceEncodedFullPinyin(candidate);
+        auto word = candidate.toString();
+        if (word.empty() || encoded.size() != syllables * 2 ||
+            std::ranges::any_of(results, [&](const auto &old) {
+                return old.word == word && old.encodedPinyin == encoded;
+            })) {
+            continue;
+        }
+        results.push_back(
+            {std::move(word), std::move(encoded), keys.size(), candidate.score()});
+        if (results.size() == count) {
+            break;
+        }
+    }
+    return results;
+}
+
+bool PinyinContext::hasSyllableConstraints() const {
+    FCITX_D();
+    return !d->selectedSyllables_.empty() || !d->recoverySyllables_.empty() ||
+           !d->abbreviationEnabled_;
+}
+
+bool PinyinContext::constrainSyllables(
+    size_t from, size_t to,
+    MatchedPinyinSyllablesWithFuzzyFlags &syllables) const {
+    FCITX_D();
+    if (!d->recoverySyllables_.empty()) {
+        const auto match = std::ranges::find_if(
+            d->recoverySyllables_, [from, to](const auto &entry) {
+                return entry.from == from && entry.to == to;
+            });
+        if (match == d->recoverySyllables_.end()) {
+            return false;
+        }
+        syllables = match->matches;
+        return true;
+    }
+    if (d->abbreviationEnabled_ && d->usesOrdinaryShuangpinRanking() &&
+        to - from == 1 &&
+        std::ranges::any_of(syllables, [](const auto &initial) {
+            return initial.first == PinyinInitial::Zero;
+        })) {
+        // Vowel-initial abbreviations use the same prefix matching as bare
+        // consonants: o also represents ou, a represents ai/an/ao, etc.
+        syllables = PinyinEncoder::shuangpinToSyllablesWithFuzzyFlags(
+            std::string_view(userInput()).substr(from, 1), *shuangpinProfile(),
+            fuzzyFlags() | PinyinFuzzyFlag::PartialFinal);
+    }
+    // A single remaining key always offers candidates, as do an unfinished
+    // final syllable and explicitly confirmed boundaries.
+    // Other bare initials require the abbreviation threshold.
+    const bool allowIncompleteSyllable =
+        to == size() ||
+        std::ranges::any_of(d->selectedSyllables_, [from, to](const auto &s) {
+            return s.from == from && s.to == to;
+        });
+    if (!d->abbreviationEnabled_ && !allowIncompleteSyllable &&
+        size() - selectedLength() > 1) {
+        std::erase_if(syllables, [](auto &initial) {
+            std::erase_if(initial.second, [](const auto &final) {
+                return final.first == PinyinFinal::Invalid;
+            });
+            return initial.second.empty();
+        });
+    }
+    for (const auto &selected : d->selectedSyllables_) {
+        if (from >= selected.to || to <= selected.from) {
+            continue;
+        }
+        // A confirmation fixes both its reading and its segment boundaries.
+        if (from != selected.from || to != selected.to) {
+            return false;
+        }
+        std::erase_if(syllables, [&selected](auto &initial) {
+            if (initial.first != selected.syllable.initial()) {
+                return true;
+            }
+            std::erase_if(initial.second, [&selected](const auto &final) {
+                return selected.syllable.final() != PinyinFinal::Invalid &&
+                       final.first != selected.syllable.final();
+            });
+            return initial.second.empty();
+        });
+    }
+    return true;
 }
 
 void PinyinContext::setMaxSentenceLength(int length) {
@@ -465,20 +930,39 @@ int PinyinContext::maxSentenceLength() const {
 
 bool PinyinContext::typeImpl(const char *s, size_t length) {
     FCITX_D();
-    if (d->maxSentenceLength_ > 0 && !d->candidates_.empty()) {
+    const auto *composition = d->compositionCandidate();
+    if (d->maxSentenceLength_ > 0 &&
+        (composition || d->usesOrdinaryShuangpinRanking())) {
         auto size = 0;
-        for (const auto &s : d->candidates_[0].sentence()) {
-            // This is pinyin length + 1
-            auto segLength = s->path().size();
-            size +=
-                std::max(static_cast<decltype(segLength)>(1), segLength) - 1;
+        size_t covered = 0;
+        if (composition) {
+            for (const auto &s : composition->sentence()) {
+                // This is pinyin length + 1
+                auto segLength = s->path().size();
+                size +=
+                    std::max(static_cast<decltype(segLength)>(1), segLength) - 1;
+                covered = s->to()->index();
+            }
+        }
+        const auto remaining = this->size() - selectedLength();
+        if (d->usesOrdinaryShuangpinRanking() && remaining > covered) {
+            size += remaining - covered;
         }
         if (size > d->maxSentenceLength_) {
             return false;
         }
     }
     auto changed = cancelTill(cursor());
-    changed = InputBuffer::typeImpl(s, length) || changed;
+    const auto insertion = cursor();
+    const bool append = insertion == size();
+    const auto typed = InputBuffer::typeImpl(s, length);
+    if (typed) {
+        d->discardSyllablesFrom(insertion);
+        if (!append) {
+            d->refreshSelectedSyllableInputs(userInput());
+        }
+    }
+    changed = typed || changed;
     if (changed) {
         update();
     }
@@ -490,11 +974,13 @@ void PinyinContext::erase(size_t from, size_t to) {
         return;
     }
 
+    FCITX_D();
+    d->discardSyllablesFrom(from);
     // check if erase everything
     if (from == 0 && to >= size()) {
-        FCITX_D();
         d->clearCandidates();
         d->selected_.clear();
+        d->selectedSyllables_.clear();
         d->lattice_.clear();
         d->matchState_.clear();
         d->segs_ = SegmentGraph();
@@ -502,6 +988,13 @@ void PinyinContext::erase(size_t from, size_t to) {
         cancelTill(from);
     }
     InputBuffer::erase(from, to);
+    // Remove only input that existed at each confirmation. Appended keys must
+    // still be deleted before that confirmation can be undone.
+    for (auto &syllable : d->selectedSyllables_) {
+        if (from < syllable.input.size()) {
+            syllable.input.erase(from, to - from);
+        }
+    }
 
     if (!empty()) {
         update();
@@ -530,8 +1023,11 @@ int PinyinContext::pinyinBeforeCursor() const {
         return -1;
     }
     c -= len;
-    if (!d->candidates_.empty()) {
-        for (const auto &s : d->candidates_[0].sentence()) {
+    const auto *composition = d->compositionCandidate();
+    size_t covered = 0;
+    if (composition) {
+        for (const auto &s : composition->sentence()) {
+            covered = s->to()->index();
             for (auto iter = s->path().begin(),
                       end = std::prev(s->path().end());
                  iter < end; iter++) {
@@ -542,6 +1038,10 @@ int PinyinContext::pinyinBeforeCursor() const {
                 }
             }
         }
+    }
+    if (d->usesOrdinaryShuangpinRanking() && c > covered &&
+        c <= size() - len) {
+        return len + c - 1;
     }
     return -1;
 }
@@ -554,8 +1054,11 @@ int PinyinContext::pinyinAfterCursor() const {
         return -1;
     }
     c -= len;
-    if (!d->candidates_.empty()) {
-        for (const auto &s : d->candidates_[0].sentence()) {
+    const auto *composition = d->compositionCandidate();
+    size_t covered = 0;
+    if (composition) {
+        for (const auto &s : composition->sentence()) {
+            covered = s->to()->index();
             for (auto iter = s->path().begin(),
                       end = std::prev(s->path().end());
                  iter < end; iter++) {
@@ -566,12 +1069,31 @@ int PinyinContext::pinyinAfterCursor() const {
             }
         }
     }
+    if (d->usesOrdinaryShuangpinRanking() && c >= covered &&
+        c < size() - len) {
+        return len + c + 1;
+    }
     return -1;
 }
 
 const std::vector<SentenceResult> &PinyinContext::candidates() const {
     FCITX_D();
     return d->candidates_;
+}
+
+bool PinyinContext::isShuangpinAbbreviation(const SentenceResult &candidate) const {
+    FCITX_D();
+    return d->isOrdinaryShuangpinAbbreviation(candidate) ||
+           isBestShuangpinAbbreviation(candidate);
+}
+
+bool PinyinContext::isBestShuangpinAbbreviation(
+    const SentenceResult &candidate) const {
+    FCITX_D();
+    return d->bestAbbreviation_ &&
+           candidateSelectTo(candidate) == d->bestAbbreviationEnd_ &&
+           d->usesOrdinaryShuangpinRanking() && !d->needCandidatesToCursor() &&
+           candidateDedupByPinyin(candidate) == *d->bestAbbreviation_;
 }
 
 const std::unordered_set<std::string> &PinyinContext::candidateSet() const {
@@ -685,14 +1207,61 @@ void PinyinContext::update() {
         if (!d->selected_.empty()) {
             start = d->selected_.back().back().offset_;
         }
+        const auto minimum = d->ime_->partialSpLength();
+        const bool abbreviationEnabled =
+            minimum > 0 && size() - start >= minimum &&
+            (!useShuangpin() || fuzzyFlags().test(PinyinFuzzyFlag::PartialSp));
+        // Appending turns the previous unfinished final into an interior
+        // segment. Its cached wildcard matches must not survive this change
+        // or crossing the abbreviation threshold in either direction.
+        if (!abbreviationEnabled || !d->abbreviationEnabled_) {
+            d->resetMatching();
+        }
+        d->abbreviationEnabled_ = abbreviationEnabled;
+        const auto spProfile = d->matchState_.shuangpinProfile();
+        const auto parse = [&](size_t from, size_t to) {
+            const auto input = userInput().substr(from, to - from);
+            return spProfile
+                       ? PinyinEncoder::parseUserShuangpin(
+                             input, *spProfile, fuzzyFlags(),
+                             abbreviationEnabled ? size_t{2} : size_t{0})
+                       : PinyinEncoder::parseUserPinyin(
+                             input, d->matchState_.correctionProfile().get(),
+                             fuzzyFlags());
+        };
         SegmentGraph newGraph;
-        if (auto spProfile = d->matchState_.shuangpinProfile()) {
-            newGraph = PinyinEncoder::parseUserShuangpin(
-                userInput().substr(start), *spProfile, d->ime_->fuzzyFlags());
+        if (d->selectedSyllables_.empty()) {
+            newGraph = parse(start, size());
         } else {
-            newGraph = PinyinEncoder::parseUserPinyin(
-                userInput().substr(start), d->ime_->correctionProfile().get(),
-                d->ime_->fuzzyFlags());
+            newGraph = SegmentGraph(userInput().substr(start));
+            const auto appendUnconfirmed = [&](size_t from, size_t to) {
+                if (from == to) {
+                    return;
+                }
+                const auto part = parse(from, to);
+                for (size_t i = 0; i < part.size(); i++) {
+                    for (const auto &node : part.nodes(i)) {
+                        for (const auto &next : node.nexts()) {
+                            newGraph.addNext(from - start + node.index(),
+                                             from - start + next.index());
+                        }
+                    }
+                }
+            };
+            auto offset = start;
+            auto ordered = d->selectedSyllables_;
+            std::ranges::sort(ordered, {}, &SelectedSyllable::from);
+            for (const auto &selected : ordered) {
+                if (selected.from < start) {
+                    continue;
+                }
+                appendUnconfirmed(offset, selected.from);
+                // A confirmation fixes its segment even if another reading
+                // could span it, or more keys are appended afterward.
+                newGraph.addNext(selected.from - start, selected.to - start);
+                offset = selected.to;
+            }
+            appendUnconfirmed(offset, size());
         }
         d->segs_.merge(
             newGraph,
@@ -719,6 +1288,8 @@ void PinyinContext::update() {
         auto beginSize = d->candidates_.size();
         const auto distancePenalty =
             d->ime_->model()->unknownPenalty() / PINYIN_DISTANCE_PENALTY_FACTOR;
+        // distanceToEnd follows the first successor of each node. Its distance
+        // is already available when visiting indices in reverse order.
         std::vector<size_t> distances(graph.size() + 1, 0);
         for (size_t i = graph.size(); i > 0; i--) {
             const auto *graphNode = graph.getNode(i);
@@ -781,12 +1352,93 @@ void PinyinContext::update() {
                 }
             }
         }
-        std::sort(d->candidates_.begin() + beginSize, d->candidates_.end(),
-                  std::greater<>());
+        const bool ordinaryShuangpin = d->usesOrdinaryShuangpinRanking();
+        if (ordinaryShuangpin && graph.size() == 2 && cursor() == size() &&
+            std::ranges::none_of(d->selectedSyllables_,
+                                [start](const auto &syllable) {
+                                    return syllable.to > start;
+                                }) &&
+            fuzzyFlags().test(PinyinFuzzyFlag::Correction) &&
+            std::ranges::all_of(graph.data(), [](char key) {
+                return fcitx::charutils::islower(key) || key == ';';
+            })) {
+            const auto hasCompleteSyllable = [&](PinyinFuzzyFlags flags) {
+                const auto matches =
+                    PinyinEncoder::shuangpinToSyllablesWithFuzzyFlags(
+                        graph.data(), *shuangpinProfile(), flags);
+                return std::ranges::any_of(matches, [](const auto &initial) {
+                    return initial.first != PinyinInitial::Invalid &&
+                           std::ranges::any_of(
+                               initial.second, [](const auto &final) {
+                                   return final.first != PinyinFinal::Invalid;
+                               });
+                });
+            };
+            if (!hasCompleteSyllable(
+                    fuzzyFlags().unset(PinyinFuzzyFlag::Correction)) &&
+                hasCompleteSyllable(fuzzyFlags())) {
+                // A corrected pair is one pending syllable. Single-character
+                // prefixes would ignore its second key and offer unrelated
+                // readings; complete abbreviations remain valid alternatives.
+                std::erase_if(d->candidates_, [&](const auto &candidate) {
+                    return candidateSelectTo(candidate) < graph.size() &&
+                           fcitx::utf8::length(candidate.toString()) == 1;
+                });
+            }
+        }
+        if (useShuangpin()) {
+            // N-best includes EOS, while appended dictionary paths used to
+            // omit it. Replay each represented path once from the same model
+            // state: this also handles N-best's alternative predecessor paths.
+            const auto endNodes = d->lattice_.nodes(nullptr);
+            if (!endNodes.empty()) {
+                const auto &eos = endNodes.front();
+                for (auto &candidate : d->candidates_) {
+                    State current = state;
+                    float score = 0;
+                    for (const auto *node : candidate.sentence()) {
+                        State next;
+                        score += d->ime_->model()->score(current, *node, next) +
+                                 node->cost();
+                        current = next;
+                    }
+                    State afterEOS;
+                    score += d->ime_->model()->score(current, eos, afterEOS);
+                    if (!candidate.sentence().empty()) {
+                        const auto *endpoint =
+                            candidate.sentence().back()->to();
+                        score +=
+                            static_cast<float>(distances[endpoint->index()]) *
+                            distancePenalty;
+                    }
+                    candidate.setScore(score);
+                }
+            }
+            std::stable_sort(d->candidates_.begin(), d->candidates_.end(),
+                             std::greater<>());
+            beginSize = 0;
+        } else {
+            std::sort(d->candidates_.begin() + beginSize, d->candidates_.end(),
+                      std::greater<>());
+        }
+        if (ordinaryShuangpin) {
+            for (const auto &candidate : d->candidates_) {
+                if (d->isOrdinaryShuangpinAbbreviation(candidate)) {
+                    d->bestAbbreviation_ = candidateDedupByPinyin(candidate);
+                    d->bestAbbreviationEnd_ = candidateSelectTo(candidate);
+                    break;
+                }
+            }
+        }
         {
             size_t index = 0;
             size_t count = 0;
+            size_t partialLongWordCompletionCount = 0;
             const auto limit = d->ime_->wordCandidateLimit();
+            const auto partialLongWordCandidateLimit =
+                d->ime_->partialLongWordCandidateLimit();
+            const auto &preferred = d->bestAbbreviation_;
+            bool reservePreferred = preferred.has_value();
             std::unordered_set<CandidateDedupByPinyin,
                                CandidateDedupByPinyinHash>
                 duplicateByPinyin;
@@ -798,7 +1450,9 @@ void PinyinContext::update() {
             std::erase_if(
                 d->candidates_,
                 [&candidatesSet, &duplicateByPinyin, &duplicateByRange, &index,
-                 &count, beginSize, limit](const SentenceResult &candidate) {
+                 &count, &partialLongWordCompletionCount, &reservePreferred,
+                 &preferred, beginSize, limit, partialLongWordCandidateLimit](
+                    const SentenceResult &candidate) {
                     bool beforeBeginSize = index++ < beginSize;
                     auto byPinyin = candidateDedupByPinyin(candidate);
                     if (duplicateByPinyin.contains(byPinyin)) {
@@ -808,6 +1462,19 @@ void PinyinContext::update() {
                     if (duplicateByRange.contains(byRange) &&
                         hasCorrection(candidate)) {
                         return true;
+                    }
+                    const bool isPartialLongWordCompletion =
+                        std::ranges::any_of(
+                            candidate.sentence(), [](const auto *node) {
+                                return node->template as<PinyinLatticeNode>()
+                                    .isPartialLongWordCompletion();
+                            });
+                    if (isPartialLongWordCompletion) {
+                        if (partialLongWordCompletionCount >=
+                            partialLongWordCandidateLimit) {
+                            return true;
+                        }
+                        partialLongWordCompletionCount++;
                     }
 
                     if (!beforeBeginSize && limit) {
@@ -819,8 +1486,14 @@ void PinyinContext::update() {
                                     .encodedPinyin()
                                     .size() == 2;
                         if (!isSinglePinyinWord) {
-                            if (count >= limit) {
+                            const bool isPreferred =
+                                preferred && byPinyin == *preferred;
+                            if (!isPreferred &&
+                                count >= limit - size_t{reservePreferred}) {
                                 return true;
+                            }
+                            if (isPreferred) {
+                                reservePreferred = false;
                             }
                             count++;
                         }
@@ -889,7 +1562,16 @@ std::string PinyinContext::preedit(PinyinPreeditMode mode) const {
 
 std::pair<std::string, size_t>
 PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
+    return preeditWithCursor(mode, nullptr);
+}
+
+std::pair<std::string, size_t> PinyinContext::preeditWithCursor(
+    PinyinPreeditMode mode,
+    std::vector<PinyinPreeditSyllable> *syllables) const {
     FCITX_D();
+    if (syllables) {
+        syllables->clear();
+    }
     std::string ss = selectedSentence();
     const auto len = selectedLength();
     auto c = cursor();
@@ -899,9 +1581,12 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
 
     auto resultSize = ss.size();
 
-    if (!d->candidates_.empty()) {
-        bool first = true;
-        for (const auto &node : d->candidates_[0].sentence()) {
+    const auto *preeditCandidate = d->compositionCandidate();
+    const bool ordinaryShuangpin = d->usesOrdinaryShuangpinRanking();
+    bool first = true;
+    size_t covered = 0;
+    if (preeditCandidate) {
+        for (const auto &node : preeditCandidate->sentence()) {
             for (auto iter = node->path().begin(),
                       end = std::prev(node->path().end());
                  iter < end; iter++) {
@@ -913,6 +1598,7 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
                 }
                 auto from = (*iter)->index();
                 auto to = (*std::next(iter))->index();
+                covered = to;
                 size_t cursorInPinyin = c - from - len;
                 const size_t startPivot = resultSize;
                 auto pinyin = d->segs_.segment(from, to);
@@ -922,12 +1608,11 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
                     // that we'd like to keep the preedit as is. Otherwise,
                     // "qign" would be displayed as "qing", which would be
                     // confusing to user about what is actually being typed.
-                    syls = useShuangpin()
-                               ? PinyinEncoder::shuangpinToSyllables(
-                                     pinyin, *ime()->shuangpinProfile(),
-                                     PinyinFuzzyFlag::None)
-                               : PinyinEncoder::stringToSyllables(
-                                     pinyin, PinyinFuzzyFlag::None);
+                    syls = useShuangpin() ? PinyinEncoder::shuangpinToSyllables(
+                                                pinyin, *shuangpinProfile(),
+                                                PinyinFuzzyFlag::None)
+                                          : PinyinEncoder::stringToSyllables(
+                                                pinyin, PinyinFuzzyFlag::None);
                 }
                 std::string actualPinyin;
                 if (!syls.empty() && !syls.front().second.empty()) {
@@ -1015,6 +1700,43 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
                 if (c > from + len && c <= to + len) {
                     actualCursor = startPivot + cursorInPinyin;
                 }
+                if (syllables &&
+                    pinyin.find_first_not_of('\'') != std::string_view::npos) {
+                    syllables->push_back(
+                        {from + len, to + len, ss.substr(startPivot)});
+                }
+            }
+        }
+    }
+    const auto remaining = size() - len;
+    if (ordinaryShuangpin && covered < remaining) {
+        // A complete path can be absent after candidate limiting, or when the
+        // remaining input has no dictionary match. Keep that raw suffix and
+        // its cursor mapping even though it cannot contribute a candidate.
+        if (!first) {
+            ss += " ";
+            ++resultSize;
+        }
+        if (c >= len + covered) {
+            actualCursor = resultSize + c - len - covered;
+        }
+        const auto suffix = std::string_view(userInput()).substr(len + covered);
+        ss.append(suffix.data(), suffix.size());
+        resultSize += suffix.size();
+        if (syllables) {
+            for (size_t from = len + covered; from < size();) {
+                if (userInput()[from] == '\'') {
+                    ++from;
+                    continue;
+                }
+                auto to = from + 1;
+                while (to < size() && to < from + 2 &&
+                       userInput()[to] != '\'') {
+                    ++to;
+                }
+                syllables->push_back(
+                    {from, to, userInput().substr(from, to - from)});
+                from = to;
             }
         }
     }

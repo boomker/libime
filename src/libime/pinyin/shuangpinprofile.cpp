@@ -43,6 +43,8 @@ public:
     ShuangpinProfile::ValidInputSetType validInputs_;
     ShuangpinProfile::ValidInputSetType validInitials_;
     ShuangpinProfile::TableType spTable_;
+    std::string name_;
+    bool grouped_ = false;
 
     void buildShuangpinTable(const PinyinCorrectionProfile *correctionProfile) {
         // Set up valid inputs.
@@ -435,6 +437,7 @@ ShuangpinProfile::ShuangpinProfile(
 
         std::string_view option("方案名称=");
         if (fcitx::stringutils::consumePrefix(line, option)) {
+            d->name_ = std::string(line);
             isDefault = (line == "自然码" || line == "微软" || line == "紫光" ||
                          line == "拼音加加" || line == "中文之星" ||
                          line == "智能ABC" || line == "小鹤");
@@ -492,6 +495,78 @@ ShuangpinProfile::ShuangpinProfile(
     d->buildShuangpinTable(correctionProfile);
 }
 
+ShuangpinProfile::ShuangpinProfile(
+    const ShuangpinProfile &source,
+    const std::unordered_map<char, char> &keyMapping)
+    : ShuangpinProfile(source, [&keyMapping] {
+          std::unordered_map<char, std::vector<char>> expanded;
+          for (const auto &[key, mapped] : keyMapping) {
+              expanded.emplace(key, std::vector<char>{mapped});
+          }
+          return expanded;
+      }()) {}
+
+ShuangpinProfile::ShuangpinProfile(
+    const ShuangpinProfile &source,
+    const std::unordered_map<char, std::vector<char>> &keyMapping)
+    : d_ptr(std::make_unique<ShuangpinProfilePrivate>()) {
+    FCITX_D();
+    d->name_ = source.name();
+    d->grouped_ = true;
+    for (const auto &[input, syllables] : source.table()) {
+        std::vector<std::string> mapped{""};
+        for (char key : input) {
+            auto iter = keyMapping.find(key);
+            if (iter == keyMapping.end()) {
+                mapped.clear();
+                break;
+            }
+            std::vector<std::string> next;
+            for (const auto &prefix : mapped) {
+                for (char alternative : iter->second) {
+                    next.push_back(prefix + alternative);
+                }
+            }
+            mapped = std::move(next);
+        }
+        for (const auto &code : mapped) {
+            auto &result = d->spTable_[code];
+            for (const auto &[syllable, flags] : syllables) {
+                auto [begin, end] = result.equal_range(syllable);
+                // A correction may be visited before the exact spelling when
+                // different source keys collapse onto the same grouped key.
+                if (flags == PinyinFuzzyFlag::None) {
+                    if (begin == end) {
+                        result.emplace(syllable, flags);
+                    } else if (begin->second != PinyinFuzzyFlag::None) {
+                        result.erase(syllable);
+                        result.emplace(syllable, flags);
+                    }
+                    continue;
+                }
+                if (begin != end && begin->second == PinyinFuzzyFlag::None) {
+                    continue;
+                }
+                if (std::none_of(begin, end, [flags](const auto &item) {
+                        return item.second == flags;
+                    })) {
+                    result.emplace(syllable, flags);
+                }
+            }
+        }
+    }
+    for (char key : source.validInput()) {
+        if (auto iter = keyMapping.find(key); iter != keyMapping.end()) {
+            d->validInputs_.insert(iter->second.begin(), iter->second.end());
+        }
+    }
+    for (char key : source.validInitial()) {
+        if (auto iter = keyMapping.find(key); iter != keyMapping.end()) {
+            d->validInitials_.insert(iter->second.begin(), iter->second.end());
+        }
+    }
+}
+
 FCITX_DEFINE_DPTR_COPY_AND_DEFAULT_DTOR_AND_MOVE(ShuangpinProfile)
 
 // Deprecated, keep to only keep ABI stable.
@@ -500,6 +575,11 @@ void ShuangpinProfile::buildShuangpinTable() {}
 const ShuangpinProfile::TableType &ShuangpinProfile::table() const {
     FCITX_D();
     return d->spTable_;
+}
+
+bool ShuangpinProfile::isGrouped() const {
+    FCITX_D();
+    return d->grouped_;
 }
 
 const ShuangpinProfile::ValidInputSetType &
@@ -512,5 +592,10 @@ const ShuangpinProfile::ValidInputSetType &
 ShuangpinProfile::validInitial() const {
     FCITX_D();
     return d->validInitials_;
+}
+
+const std::string &ShuangpinProfile::name() const {
+    FCITX_D();
+    return d->name_;
 }
 } // namespace libime

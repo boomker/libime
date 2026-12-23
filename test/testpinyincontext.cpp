@@ -65,6 +65,43 @@ int main() {
     ime.dict()->load(PinyinDictionary::UserDict, ss, PinyinDictFormat::Text);
     ime.dict()->addWord(1, "zi'ji'ge'zi", "自机各自");
     ime.setFuzzyFlags(PinyinFuzzyFlag::Inner);
+    {
+        PinyinContext fullPinyin(&ime);
+        auto checkPartialScores = [&ime](const PinyinContext &context) {
+            const auto penalty =
+                ime.model()->unknownPenalty() / PINYIN_DISTANCE_PENALTY_FACTOR;
+            size_t checkedPartial = 0;
+            for (const auto &candidate : context.candidates()) {
+                if (candidate.sentence().empty()) {
+                    continue;
+                }
+                const auto *endpoint = candidate.sentence().back()->to();
+                if (endpoint->index() == context.size()) {
+                    continue;
+                }
+                size_t distance = 0;
+                while (!endpoint->nexts().empty()) {
+                    endpoint = &endpoint->nexts().front();
+                    ++distance;
+                }
+                const auto expected = candidate.sentence().back()->score() +
+                                      static_cast<float>(distance) * penalty;
+                FCITX_ASSERT(std::abs(candidate.score() - expected) < 0.0001F);
+                ++checkedPartial;
+            }
+            FCITX_ASSERT(checkedPartial > 0);
+        };
+
+        fullPinyin.type("xianshi");
+        checkPartialScores(fullPinyin);
+        fullPinyin.type("hao");
+        checkPartialScores(fullPinyin);
+        for (int i = 0; i < 6; ++i) {
+            fullPinyin.backspace();
+        }
+        checkPartialScores(fullPinyin);
+    }
+
     PinyinContext c(&ime);
 
     {

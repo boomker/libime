@@ -48,14 +48,14 @@ void PinyinMatchState::discardNode(
 
 PinyinFuzzyFlags PinyinMatchState::fuzzyFlags() const {
     FCITX_D();
-    return d->context_->ime()->fuzzyFlags();
+    return d->context_->fuzzyFlags();
 }
 
 std::shared_ptr<const ShuangpinProfile>
 PinyinMatchState::shuangpinProfile() const {
     FCITX_D();
     if (d->context_->useShuangpin()) {
-        return d->context_->ime()->shuangpinProfile();
+        return d->context_->shuangpinProfile();
     }
     return {};
 }
@@ -63,7 +63,7 @@ PinyinMatchState::shuangpinProfile() const {
 std::shared_ptr<const PinyinCorrectionProfile>
 PinyinMatchState::correctionProfile() const {
     FCITX_D();
-    if (d->context_->ime()->fuzzyFlags().test(PinyinFuzzyFlag::Correction)) {
+    if (d->context_->fuzzyFlags().test(PinyinFuzzyFlag::Correction)) {
         return d->context_->ime()->correctionProfile();
     }
     return {};
@@ -72,6 +72,20 @@ PinyinMatchState::correctionProfile() const {
 size_t PinyinMatchState::partialLongWordLimit() const {
     FCITX_D();
     return d->context_->ime()->partialLongWordLimit();
+}
+
+bool PinyinMatchState::hasSyllableConstraints() const {
+    FCITX_D();
+    return d->context_->hasSyllableConstraints();
+}
+
+bool PinyinMatchState::constrainSyllables(
+    size_t from, size_t to,
+    MatchedPinyinSyllablesWithFuzzyFlags &syllables) const {
+    FCITX_D();
+    const auto offset = d->context_->selectedLength();
+    return d->context_->constrainSyllables(from + offset, to + offset,
+                                           syllables);
 }
 
 void PinyinMatchState::discardDictionary(size_t idx) {

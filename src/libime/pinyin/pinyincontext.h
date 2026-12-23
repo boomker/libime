@@ -19,20 +19,70 @@
 #include <libime/core/languagemodel.h>
 #include <libime/core/lattice.h>
 #include <libime/pinyin/libimepinyin_export.h>
+#include <libime/pinyin/pinyinencoder.h>
 #include "libime/core/historybigram.h"
 
 namespace libime {
 class PinyinIME;
 class PinyinContextPrivate;
+class ShuangpinProfile;
 enum class PinyinPreeditMode;
 
+/// An owned recovery hypothesis; it never refers to a temporary lattice.
+struct ShuangpinRecoveryCandidate {
+    std::string word;
+    std::string encodedPinyin;
+    size_t inputLength;
+    float score = 0;
+};
+
+/// A displayed syllable and its absolute range in the original input.
+struct PinyinPreeditSyllable {
+    size_t from;
+    size_t to;
+    std::string text;
+};
+
 class LIBIMEPINYIN_EXPORT PinyinContext : public InputBuffer {
+    friend class PinyinMatchState;
+
 public:
     PinyinContext(PinyinIME *ime);
     virtual ~PinyinContext();
 
     void setUseShuangpin(bool sp);
     bool useShuangpin() const;
+
+    /// Effective IME flags after this context's layout restriction.
+    PinyinFuzzyFlags fuzzyFlags() const;
+    /// Restrict neighbor correction without changing the shared IME setting.
+    /// Changing the restriction re-decodes the current input.
+    void setCorrectionEnabled(bool enabled);
+
+    /// Override this context's profile. nullptr restores the shared IME
+    /// profile. Changing the override clears only this context's composition.
+    void setShuangpinProfile(std::shared_ptr<const ShuangpinProfile> profile);
+    std::shared_ptr<const ShuangpinProfile> shuangpinProfile() const;
+
+    /// First unconfirmed syllable in the original input, skipping separators
+    /// and the prefix already selected as Chinese words.
+    size_t nextSyllableOffset() const;
+    /// Whether this exact input range has already been confirmed.
+    bool syllableSelected(size_t from, size_t to) const;
+    /// Whether any confirmed syllable overlaps this input range.
+    bool hasSelectedSyllable(size_t from, size_t to) const;
+    /// Confirm a pinyin or shuangpin syllable without replacing its input keys.
+    bool selectSyllable(size_t from, size_t to, PinyinSyllable syllable);
+    /// Undo the last confirmation at the input end, after subsequent input
+    /// has been removed. Word selections must be cancelled separately.
+    bool cancelSyllable();
+
+    /// Decode complete ordinary shuangpin pairs with at most two invalid pairs.
+    /// Uses the same normal-first, correction-second readings as the syllable
+    /// actions, while leaving this context and shared IME options unchanged.
+    /// Results consume the entire unselected input and are bounded to three.
+    std::vector<ShuangpinRecoveryCandidate>
+    shuangpinRecoveryCandidates(size_t limit = 3) const;
 
     void erase(size_t from, size_t to) override;
     void setCursor(size_t pos) override;
@@ -41,6 +91,13 @@ public:
     void setMaxSentenceLength(int length);
 
     const std::vector<SentenceResult> &candidates() const;
+
+    /// Ordinary (non-grouped) shuangpin abbreviations that consume all input
+    /// with one key per encoded syllable. Explicit confirmations are excluded.
+    bool isShuangpinAbbreviation(const SentenceResult &candidate) const;
+    /// The highest-scoring abbreviation before the word-candidate limit, kept
+    /// for frontend homepage reservation without changing the score order.
+    bool isBestShuangpinAbbreviation(const SentenceResult &candidate) const;
 
     /**
      * Return the set of candidates, useful for deduplication.
@@ -94,6 +151,9 @@ public:
     /// Mixed preedit (selected hanzi + pinyin).
     std::pair<std::string, size_t>
     preeditWithCursor(PinyinPreeditMode mode) const;
+    std::pair<std::string, size_t>
+    preeditWithCursor(PinyinPreeditMode mode,
+                      std::vector<PinyinPreeditSyllable> *syllables) const;
 
     std::string preedit() const;
 
@@ -191,6 +251,10 @@ protected:
     bool typeImpl(const char *s, size_t length) override;
 
 private:
+    bool hasSyllableConstraints() const;
+    bool
+    constrainSyllables(size_t from, size_t to,
+                       MatchedPinyinSyllablesWithFuzzyFlags &syllables) const;
     void update();
     bool learnWord();
     std::unique_ptr<PinyinContextPrivate> d_ptr;

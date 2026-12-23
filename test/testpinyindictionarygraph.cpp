@@ -20,8 +20,10 @@
 #include "libime/core/userlanguagemodel.h"
 #include "libime/pinyin/pinyincontext.h"
 #include "libime/pinyin/pinyindictionary.h"
+#include "libime/pinyin/pinyinencoder.h"
 #include "libime/pinyin/pinyinime.h"
 #include "libime/pinyin/pinyinmatchstate.h"
+#include "libime/pinyin/shuangpinprofile.h"
 
 using namespace libime;
 
@@ -198,11 +200,65 @@ void testLongConvergingGraph() {
     }
 }
 
+void testLongPartialShuangpin() {
+    PinyinIME ime(std::make_unique<PinyinDictionary>(),
+                  std::make_unique<UserLanguageModel>());
+    auto profile =
+        std::make_shared<ShuangpinProfile>(ShuangpinBuiltinProfile::Xiaohe);
+    ime.setShuangpinProfile(profile);
+    ime.setFuzzyFlags(PinyinFuzzyFlag::PartialSp);
+    ime.setPartialSpLength(2);
+    ime.dict()->addWord(PinyinDictionary::SystemDict, "wo", "我", -1.0F);
+    ime.dict()->addWord(PinyinDictionary::SystemDict, "ke'yi", "可以", -1.0F);
+    ime.dict()->addWord(PinyinDictionary::SystemDict, "fa", "法", -1.0F);
+    PinyinContext context(&ime);
+    context.setUseShuangpin(true);
+    const std::string input =
+        "wocsldmwyzjmgohdkeyizdhzxrcidkbujxpbybbnvudeuurufa";
+    context.type(input);
+    PinyinMatchState state(&context);
+    const auto graph = PinyinEncoder::parseUserShuangpin(
+        input, *profile, PinyinFuzzyFlag::PartialSp, 2);
+    // There are only 51 nodes but over 33 million paths through this graph.
+    const auto matches = match(*ime.dict(), graph, {}, &state);
+    FCITX_ASSERT(contains(matches, "我", {0, 2}));
+    FCITX_ASSERT(contains(matches, "可以", {16, 18, 20}));
+    FCITX_ASSERT(contains(matches, "法", {48, 50}));
+
+    SegmentGraph incrementalGraph;
+    PinyinMatchState incrementalState(&context);
+    for (size_t length = 1; length <= graph.size(); ++length) {
+        // Syllable constraints read the context's input at graph offsets.
+        const auto prefix = input.substr(0, length);
+        context.clear();
+        context.type(prefix);
+        Nodes retained;
+        for (size_t i = 0; i <= incrementalGraph.size(); ++i) {
+            for (const auto &node : incrementalGraph.nodes(i)) {
+                retained.insert(&node);
+            }
+        }
+        auto replacement = PinyinEncoder::parseUserShuangpin(
+            prefix, *profile, PinyinFuzzyFlag::PartialSp, 2);
+        incrementalGraph.merge(replacement, [&](const Nodes &discarded) {
+            incrementalState.discardNode(discarded);
+            for (const auto *node : discarded) {
+                retained.erase(node);
+            }
+        });
+        PinyinMatchState freshState(&context);
+        FCITX_ASSERT(
+            match(*ime.dict(), incrementalGraph, retained, &incrementalState) ==
+            match(*ime.dict(), incrementalGraph, retained, &freshState));
+    }
+}
+
 } // namespace
 
 int main() {
     testConvergingPaths();
     testCachedPrefixEdits();
     testLongConvergingGraph();
+    testLongPartialShuangpin();
     return 0;
 }

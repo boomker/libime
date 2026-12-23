@@ -6,6 +6,7 @@ set(LIBIME_SINGLE_FILE_TEST
     testpinyindata
     testpinyinencoder
     testsegmentgraph
+    testpinyinpartialshuangpin
     testpinyindictionarygraph
     testinputbuffer
     testhistorybigram
