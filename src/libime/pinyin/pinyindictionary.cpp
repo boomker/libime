@@ -296,6 +296,9 @@ void PinyinDictionaryPrivate::addEmptyMatch(
                 continue;
             }
             const auto &trie = *q->trie(i);
+            if (trie.empty()) {
+                continue;
+            }
             currentMatches.emplace_back(&trie, 0, vec, flags_[i]);
             currentMatches.back().triePositions().emplace_back(0, 0);
         }
@@ -428,8 +431,8 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
     // minimumLongWordLength is to prevent algorithm runs too slow.
     const bool matchLongWordEnabled =
         context.partialLongWordLimit_ &&
-        std::max(minimumLongWordLength, context.partialLongWordLimit_) + 1 <=
-            path.path_.size() &&
+        std::max(minimumLongWordLength, context.partialLongWordLimit_) <=
+            path.size() &&
         !path.flags_.test(PinyinDictFlag::FullMatch);
 
     const bool matchLongWord =
@@ -674,6 +677,9 @@ void PinyinDictionary::matchWords(const char *data, size_t size,
             continue;
         }
         const auto &trie = *this->trie(i);
+        if (trie.empty()) {
+            continue;
+        }
         nodes.emplace_back(&trie, 0);
     }
     for (size_t i = 0; i <= size && !nodes.empty(); i++) {
@@ -714,6 +720,9 @@ void PinyinDictionary::matchWordsPrefix(const char *data, size_t size,
             continue;
         }
         const auto &trie = *this->trie(i);
+        if (trie.empty()) {
+            continue;
+        }
         nodes.emplace_back(&trie, 0);
     }
     for (size_t i = 0; i < size && !nodes.empty(); i++) {
@@ -776,11 +785,11 @@ PinyinDictionary::TrieType PinyinDictionary::load(std::istream &in,
 }
 
 void PinyinDictionary::loadText(size_t idx, std::istream &in) {
-    *mutableTrie(idx) = loadTextImpl(in);
+    setTrie(idx, loadTextImpl(in));
 }
 
 void PinyinDictionary::loadBinary(size_t idx, std::istream &in) {
-    *mutableTrie(idx) = loadBinaryImpl(in);
+    setTrie(idx, loadBinaryImpl(in));
 }
 
 void PinyinDictionary::save(size_t idx, const char *filename,
@@ -870,6 +879,9 @@ void PinyinDictionary::setFlags(size_t idx, PinyinDictFlags flags) {
         return;
     }
     d->flags_.resize(dictSize());
-    d->flags_[idx] = flags;
+    if (d->flags_[idx] != flags) {
+        d->flags_[idx] = flags;
+        emit<TrieDictionary::dictionaryChanged>(idx);
+    }
 }
 } // namespace libime

@@ -191,10 +191,24 @@ public:
     std::vector<fcitx::ScopedConnection> conn_;
     std::list<PinyinWordNode> contextWords_;
 
-    void resetMatching() {
+    void resetMatching(bool clearMatchCache = true) {
+        // Cached lattice states reference context and selection word nodes.
+        clearCandidates();
         lattice_.clear();
-        matchState_.clear();
-        segs_ = SegmentGraph();
+        if (clearMatchCache || !selectedSyllables_.empty()) {
+            // Confirmed syllables depend on the offset of the remaining input.
+            matchState_.clear();
+            segs_ = SegmentGraph();
+        } else if (segs_.size() > 0) {
+            // Keep string-keyed dictionary caches across context changes.
+            SegmentGraph emptyGraph;
+            segs_.merge(
+                emptyGraph,
+                [this](
+                    const std::unordered_set<const SegmentGraphNode *> &nodes) {
+                    matchState_.discardNode(nodes);
+                });
+        }
     }
 
     void discardSyllablesFrom(size_t pos) {
@@ -324,6 +338,35 @@ public:
         return true;
     }
 
+    PinyinWordNode makeContextWordNode(const std::string &word) const {
+        return {{word, ""}, ime_->model()->index(word)};
+    }
+
+    PinyinWordNode
+    makeContextWordNode(const HistoryBigram::WordWithCode &word) const {
+        return {word, ime_->model()->index(word.first)};
+    }
+
+    template <typename T>
+    void updateContextWords(std::span<const T> words, bool clear) {
+        if (words.empty() && (!clear || contextWords_.empty())) {
+            return;
+        }
+        if (clear) {
+            contextWords_.clear();
+        }
+        const size_t needed = LanguageModel::maxOrder() - 1;
+        for (const auto &word : words.last(std::min(words.size(), needed))) {
+            contextWords_.push_back(makeContextWordNode(word));
+        }
+        while (contextWords_.size() > needed) {
+            contextWords_.pop_front();
+        }
+        resetMatching(/*clearMatchCache=*/false);
+        FCITX_Q();
+        q->update();
+    }
+
     void updateCandidatesToCursor() const {
         FCITX_Q();
         if (!candidatesToCursorNeedUpdate_) {
@@ -418,10 +461,9 @@ public:
             }
         }
 
-        if (!selectedSyllables_.empty()) {
-            // A selected word changes the offset of the remaining graph.
-            resetMatching();
-        }
+        // Changing selected_ changes the start state of remaining segments even
+        // if they share a prefix with previous unselected input.
+        resetMatching(/*clearMatchCache=*/false);
         q->update();
     }
 
@@ -565,7 +607,10 @@ PinyinContext::PinyinContext(PinyinIME *ime)
         ime->dict()->connect<PinyinDictionary::dictionaryChanged>(
             [this](size_t) {
                 FCITX_D();
-                d->matchState_.clear();
+                d->resetMatching();
+                if (!empty() && !selected()) {
+                    update();
+                }
             }));
 }
 
@@ -573,12 +618,15 @@ PinyinContext::~PinyinContext() {}
 
 void PinyinContext::setUseShuangpin(bool sp) {
     FCITX_D();
-    if (d->sp_ != sp && !d->selectedSyllables_.empty()) {
-        d->selectedSyllables_.clear();
-        d->resetMatching();
+    if (d->sp_ == sp) {
+        return;
     }
+    d->selectedSyllables_.clear();
     d->sp_ = sp;
-    d->matchState_.clear();
+    d->resetMatching();
+    if (!empty() && !selected()) {
+        update();
+    }
 }
 
 bool PinyinContext::useShuangpin() const {
@@ -978,12 +1026,9 @@ void PinyinContext::erase(size_t from, size_t to) {
     d->discardSyllablesFrom(from);
     // check if erase everything
     if (from == 0 && to >= size()) {
-        d->clearCandidates();
         d->selected_.clear();
         d->selectedSyllables_.clear();
-        d->lattice_.clear();
-        d->matchState_.clear();
-        d->segs_ = SegmentGraph();
+        d->resetMatching();
     } else {
         cancelTill(from);
     }
@@ -1163,9 +1208,7 @@ void PinyinContext::cancel() {
         // There is no point to reuse any existing matching state.
         // For example, cancel from (tao zi) tao zi to  tao zi tao zi.
         // Even if they share the same prefix, the start state won't be same.
-        d->lattice_.clear();
-        d->matchState_.clear();
-        d->segs_ = SegmentGraph();
+        d->resetMatching(/*clearMatchCache=*/false);
     }
     update();
 }
@@ -1175,6 +1218,9 @@ State PinyinContext::state() const {
     auto *model = d->ime_->model();
     State state = model->nullState();
     for (const auto &word : d->contextWords_) {
+        if (word.word().empty()) {
+            continue;
+        }
         State temp;
         model->score(state, word, temp);
         state = std::move(temp);
@@ -1845,29 +1891,18 @@ void PinyinContext::learn() {
 void PinyinContext::setContextWords(
     const std::vector<std::string> &contextWords) {
     FCITX_D();
-    d->contextWords_.clear();
-    appendContextWords(contextWords);
+    d->updateContextWords(std::span{contextWords}, /*clear=*/true);
 }
 
 void PinyinContext::clearContextWords() {
     FCITX_D();
-    d->contextWords_.clear();
+    d->updateContextWords(std::span<const std::string>{}, /*clear=*/true);
 }
 
 void PinyinContext::appendContextWords(
     const std::vector<std::string> &contextWords) {
     FCITX_D();
-
-    size_t needed = LanguageModel::maxOrder() - 1;
-
-    for (const auto &word :
-         std::span{contextWords}.last(std::min(contextWords.size(), needed))) {
-        d->contextWords_.push_back(
-            PinyinWordNode({word, ""}, d->ime_->model()->index(word)));
-    }
-    while (d->contextWords_.size() > needed) {
-        d->contextWords_.pop_front();
-    }
+    d->updateContextWords(std::span{contextWords}, /*clear=*/false);
 }
 
 std::vector<std::string> PinyinContext::contextWords() const {
@@ -1883,24 +1918,13 @@ std::vector<std::string> PinyinContext::contextWords() const {
 void PinyinContext::setContextWordsWithPinyin(
     const std::vector<HistoryBigram::WordWithCode> &contextWordsWithPinyin) {
     FCITX_D();
-    d->contextWords_.clear();
-    appendContextWordsWithPinyin(contextWordsWithPinyin);
+    d->updateContextWords(std::span{contextWordsWithPinyin}, /*clear=*/true);
 }
 
 void PinyinContext::appendContextWordsWithPinyin(
     const std::vector<HistoryBigram::WordWithCode> &contextWordsWithPinyin) {
     FCITX_D();
-
-    size_t needed = LanguageModel::maxOrder() - 1;
-
-    for (const auto &word : std::span{contextWordsWithPinyin}.last(
-             std::min(contextWordsWithPinyin.size(), needed))) {
-        d->contextWords_.push_back(
-            PinyinWordNode(word, d->ime_->model()->index(word.first)));
-    }
-    while (d->contextWords_.size() > needed) {
-        d->contextWords_.pop_front();
-    }
+    d->updateContextWords(std::span{contextWordsWithPinyin}, /*clear=*/false);
 }
 
 std::vector<HistoryBigram::WordWithCode>

@@ -264,6 +264,24 @@ void testGroupedSyllableConfirmation(PinyinIME &ime) {
     FCITX_ASSERT(!c.syllableSelected(2, 4));
     FCITX_ASSERT(c.candidateSet() == before);
 
+    // Refreshing matches must preserve positional readings and undo order.
+    FCITX_ASSERT(c.selectSyllable(2, 4, hao));
+    FCITX_ASSERT(c.selectSyllable(0, 2, bi));
+    c.setContextWords({"我"});
+    ime.dict()->addWord(PinyinDictionary::UserDict, "bi'hao", "笔号");
+    FCITX_ASSERT(c.candidateSet().contains("笔号"));
+    FCITX_ASSERT(!c.candidateSet().contains("你好"));
+    FCITX_ASSERT(!c.candidateSet().contains("比划"));
+    c.clearContextWords();
+    c.setUseShuangpin(true);
+    FCITX_ASSERT(c.cancelSyllable());
+    FCITX_ASSERT(c.syllableSelected(2, 4));
+    c.setUseShuangpin(false);
+    FCITX_ASSERT(!c.syllableSelected(2, 4));
+    FCITX_ASSERT(!c.cancelSyllable());
+    c.setUseShuangpin(true);
+    FCITX_ASSERT(c.candidateSet().contains("你好"));
+
     // Out-of-order history is invalidated by editing only the affected range.
     c.selectSyllable(2, 4, hao);
     c.selectSyllable(0, 2, bi);
